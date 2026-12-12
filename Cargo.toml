@@ -1,0 +1,39 @@
+[package]
+name = "gainmapexporter"
+version = "0.1.0"
+edition = "2021"
+description = "Export HDR master images (OpenEXR, HDR PNG, TIFF, Ultra-HDR JPEG) as web-optimized JPEG/AVIF with ISO 21496-1 gain maps"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# Core image & metadata codecs (100% pure Rust, permissive licenses)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+tiff = "0.9"
+exr = "1.73"
+jpeg-encoder = "0.6"
+quick-xml = "0.42"
+# Pure-Rust AV1/AVIF encoder (BSD-2/3-Clause)
+ravif = { version = "0.11", default-features = false, features = ["threading"] }
+rgb = "0.8"
+# HDR Desktop GUI (winit + wgpu Rgba16Float scRGB + egui-wgpu)
+egui = "0.33"
+egui-wgpu = "0.33"
+egui-winit = "0.33"
+wgpu = "27"
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+rfd = "0.15"
+sys-locale = "0.3"
+
+[[bin]]
+name = "gen_licenses"
+path = "tools/gen_licenses.rs"
+
+[profile.release]
+opt-level = 3
+lto = true

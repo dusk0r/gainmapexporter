@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local test & sample media files in project root
+/*.dng
+/*.exr
+/*.tif
+/*.tiff
+/*.jp2
+/*.jxl
+/*.png
+/*.jpg
+/*.jpeg
+/*.avif
