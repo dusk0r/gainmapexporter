@@ -12,9 +12,12 @@ use crate::gainmap::{linear_to_srgb, SDR_WHITE_NITS};
 use crate::hdr_image::{HdrImage, HdrStats};
 use crate::i18n::{Lang, Strings};
 use crate::input;
+use crate::masks::{MaskKind, MaskLayer, MAX_MASKS};
 use crate::tonemap::{self, CurvePreset, SdrParams, ToneMapper};
 use display_hdr::DisplayHdrStatus;
-use gpu_view::{HdrGpuResources, HdrUniforms, HdrViewportCallback, PreviewMode, ViewUniformConfig};
+use gpu_view::{
+    HdrGpuResources, HdrUniforms, HdrViewportCallback, MaskUniforms, PreviewMode, ViewUniformConfig,
+};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use winit::application::ApplicationHandler;
@@ -65,6 +68,13 @@ impl SimDisplay {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GradientHandle {
+    Start,
+    End,
+    Center,
+}
+
 enum BgResult {
     Loaded(PathBuf, Result<HdrImage, String>),
     Exported(PathBuf, Result<usize, String>),
@@ -97,6 +107,20 @@ struct ExporterState {
     sdr_params: SdrParams,
     auto_defaults: SdrParams,
     dragging_curve_pt: Option<usize>,
+
+    // Local masks (experimental)
+    next_mask_id: u64,
+    masks_gen: u64,
+    selected_mask: Option<usize>,
+    mask_edit_active: bool,
+    show_mask_overlay: bool,
+    brush_radius: f32,
+    brush_feather: f32,
+    brush_flow: f32,
+    brush_erase: bool,
+    last_brush_uv: Option<[f32; 2]>,
+    dragging_gradient_handle: Option<GradientHandle>,
+    gradient_drag_anchor: Option<([f32; 2], [f32; 2], [f32; 2])>,
 
     export_format: ExportFormat,
     max_edge: u32,
@@ -143,6 +167,18 @@ impl ExporterState {
             sdr_params: SdrParams::default(),
             auto_defaults: SdrParams::default(),
             dragging_curve_pt: None,
+            next_mask_id: 1,
+            masks_gen: 1,
+            selected_mask: None,
+            mask_edit_active: false,
+            show_mask_overlay: true,
+            brush_radius: 0.08,
+            brush_feather: 0.5,
+            brush_flow: 0.7,
+            brush_erase: false,
+            last_brush_uv: None,
+            dragging_gradient_handle: None,
+            gradient_drag_anchor: None,
             export_format: ExportFormat::Jpeg,
             max_edge: 0,
             gm_mode: GainMapMode::Mono,
@@ -356,6 +392,12 @@ impl ExporterState {
                     self.image = Some(Arc::new(hdr));
                     self.stats = Some(stats);
                     self.image_gen = self.image_gen.wrapping_add(1);
+                    self.masks_gen = self.masks_gen.wrapping_add(1);
+                    self.selected_mask = None;
+                    self.mask_edit_active = false;
+                    self.last_brush_uv = None;
+                    self.dragging_gradient_handle = None;
+                    self.gradient_drag_anchor = None;
                     self.zoom_fit = true;
                     self.zoom_scale = 1.0;
                     self.pan = egui::Vec2::ZERO;
@@ -419,12 +461,21 @@ impl ExporterState {
         let span = (hi - lo).max(1e-4);
         let lut = self.sdr_params.curve_lut();
         let luma_w = self.sdr_params.sdr_primaries.luma_weights();
+        let w = hdr.width.max(1);
+        let h = hdr.height.max(1);
+        let inv_w = 1.0 / w as f32;
+        let inv_h = 1.0 / h as f32;
+        let aspect = w as f32 / h as f32;
         // Fast strided sample (~32k pixels) so SDR histogram updates instantaneously while dragging sliders
         let step = (hdr.pixels.len() / 32_000).max(1);
-        for &px in hdr.pixels.iter().step_by(step) {
+        for (idx, &px) in hdr.pixels.iter().enumerate().step_by(step) {
+            let x = (idx as u32) % w;
+            let y = (idx as u32) / w;
+            let u = (x as f32 + 0.5) * inv_w;
+            let v = (y as f32 + 0.5) * inv_h;
             let in_cs = HdrImage::convert_rgb(px, hdr.primaries, self.sdr_params.sdr_primaries)
                 .map(|v| v.max(0.0));
-            let sdr = tonemap::eval_pixel(in_cs, &self.sdr_params, &lut);
+            let sdr = tonemap::eval_pixel_at(in_cs, u, v, aspect, &self.sdr_params, &lut);
             let y = (luma_w[0] * sdr[0] + luma_w[1] * sdr[1] + luma_w[2] * sdr[2]).max(1e-4);
             let ev = y.log2();
             let bin = (((ev - lo) / span) * 127.0).clamp(0.0, 127.0).round() as usize;
@@ -513,6 +564,17 @@ impl ExporterState {
                     self.zoom_fit = false;
                     self.zoom_scale = 1.0;
                     self.pan = egui::Vec2::ZERO;
+                } else if i.key_pressed(egui::Key::O) && self.selected_mask.is_some() {
+                    self.show_mask_overlay = !self.show_mask_overlay;
+                } else if i.key_pressed(egui::Key::Escape) {
+                    self.mask_edit_active = false;
+                    self.last_brush_uv = None;
+                    self.dragging_gradient_handle = None;
+                    self.gradient_drag_anchor = None;
+                } else if i.key_pressed(egui::Key::OpenBracket) {
+                    self.brush_radius = (self.brush_radius * 0.85).clamp(0.008, 0.45);
+                } else if i.key_pressed(egui::Key::CloseBracket) {
+                    self.brush_radius = (self.brush_radius / 0.85).clamp(0.008, 0.45);
                 }
             });
         }
@@ -740,8 +802,11 @@ impl ExporterState {
                                                 .clicked()
                                             {
                                                 let cs = self.sdr_params.sdr_primaries;
+                                                let masks =
+                                                    std::mem::take(&mut self.sdr_params.masks);
                                                 self.sdr_params = SdrParams {
                                                     sdr_primaries: cs,
+                                                    masks,
                                                     ..Default::default()
                                                 };
                                                 self.dragging_curve_pt = None;
@@ -753,11 +818,16 @@ impl ExporterState {
                                                 .clicked()
                                             {
                                                 if let Some(stats) = &self.stats {
+                                                    let masks =
+                                                        std::mem::take(&mut self.sdr_params.masks);
                                                     let auto = SdrParams::auto_for(
                                                         stats,
                                                         self.sdr_params.sdr_primaries,
                                                     );
-                                                    self.sdr_params = auto.clone();
+                                                    self.sdr_params = SdrParams {
+                                                        masks,
+                                                        ..auto.clone()
+                                                    };
                                                     self.auto_defaults = auto;
                                                     self.dragging_curve_pt = None;
                                                     sdr_changed = true;
@@ -906,6 +976,13 @@ impl ExporterState {
                                 }
                             });
 
+                        ui.separator();
+
+                        // --- Section 3: Local Masks (Experimental) ---
+                        if self.draw_masks_section(ui, s) {
+                            sdr_changed = true;
+                        }
+
                         if sdr_changed {
                             self.sdr_hist_dirty = true;
                             self.size_estimate = None;
@@ -919,7 +996,7 @@ impl ExporterState {
 
                         ui.separator();
 
-                        // --- Section 3: Web Export (Gain Map) ---
+                        // --- Section 4: Web Export (Gain Map) ---
                         egui::CollapsingHeader::new(egui::RichText::new(s.sec_export).strong())
                             .default_open(true)
                             .show(ui, |ui| {
@@ -1146,8 +1223,19 @@ impl ExporterState {
                         }
                     };
 
-                    // Double-click toggles Fit <-> 1:1
-                    if resp.double_clicked() {
+                    let active_mask_idx = if self.mask_edit_active && !hold_compare {
+                        self.selected_mask
+                            .filter(|&i| i < self.sdr_params.masks.len())
+                    } else {
+                        None
+                    };
+                    let active_is_brush = active_mask_idx
+                        .is_some_and(|i| self.sdr_params.masks[i].is_brush());
+                    let active_is_gradient = active_mask_idx
+                        .is_some_and(|i| self.sdr_params.masks[i].is_gradient());
+
+                    // Double-click toggles Fit <-> 1:1 (only when not actively editing a mask)
+                    if resp.double_clicked() && active_mask_idx.is_none() {
                         if self.zoom_fit {
                             self.zoom_fit = false;
                             self.zoom_scale = 1.0;
@@ -1159,22 +1247,38 @@ impl ExporterState {
                         }
                     }
 
-                    // Cursor-centered scroll zoom
+                    // Cursor-centered scroll zoom (or Shift+Scroll for brush size)
                     if resp.hovered() {
-                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                        let (scroll_y, shift_down) =
+                            ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
                         if scroll_y.abs() > 0.1 {
-                            let new_scale = (eff_scale * 1.0022f32.powf(scroll_y)).clamp(0.05, 16.0);
-                            if let Some(pos) = resp.hover_pos() {
-                                let c = pane_local_offset(pos);
-                                let ratio = new_scale / eff_scale.max(1e-4);
-                                self.pan = c - (c - self.pan) * ratio;
+                            if shift_down && active_is_brush {
+                                self.brush_radius = (self.brush_radius * 1.003f32.powf(scroll_y))
+                                    .clamp(0.008, 0.45);
+                            } else {
+                                let new_scale =
+                                    (eff_scale * 1.0022f32.powf(scroll_y)).clamp(0.05, 16.0);
+                                if let Some(pos) = resp.hover_pos() {
+                                    let c = pane_local_offset(pos);
+                                    let ratio = new_scale / eff_scale.max(1e-4);
+                                    self.pan = c - (c - self.pan) * ratio;
+                                }
+                                self.zoom_fit = false;
+                                self.zoom_scale = new_scale;
                             }
-                            self.zoom_fit = false;
-                            self.zoom_scale = new_scale;
                         }
                     }
 
-                    // Direct Split-Curtain drag vs. Image Pan
+                    // Middle-button drag always pans the image (even while editing a mask)
+                    if resp.dragged_by(egui::PointerButton::Middle) {
+                        if self.zoom_fit {
+                            self.zoom_scale = eff_scale;
+                            self.zoom_fit = false;
+                        }
+                        self.pan += resp.drag_delta();
+                    }
+
+                    // Direct Split-Curtain drag vs. Mask Tools vs. Image Pan
                     let split_x = panel_rect.left() + self.split_pos * avail.x;
                     let near_split = eff_mode == PreviewMode::SplitHdrSdr
                         && resp
@@ -1183,24 +1287,178 @@ impl ExporterState {
                     if near_split || self.dragging_split {
                         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
-                        self.dragging_split = near_split;
-                    }
-                    if resp.dragged_by(egui::PointerButton::Primary) {
-                        if self.dragging_split {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                self.split_pos =
-                                    ((pos.x - panel_rect.left()) / avail.x.max(1.0)).clamp(0.05, 0.95);
-                            }
+
+                    let pre_scale = if self.zoom_fit {
+                        fit_scale
+                    } else {
+                        self.zoom_scale.clamp(0.05, 16.0)
+                    };
+                    let pre_img_w = img.width as f32 * pre_scale;
+                    let pre_img_h = img.height as f32 * pre_scale;
+                    let screen_to_uv = |pos: egui::Pos2| -> [f32; 2] {
+                        let c = pane_local_offset(pos);
+                        [
+                            (c.x - self.pan.x) / pre_img_w.max(1.0) + 0.5,
+                            (c.y - self.pan.y) / pre_img_h.max(1.0) + 0.5,
+                        ]
+                    };
+                    let sdr_pane_center = if eff_mode == PreviewMode::SideBySide {
+                        if self.sbs_vertical {
+                            panel_rect.min + egui::Vec2::new(avail.x * 0.5, avail.y * 0.75)
                         } else {
-                            if self.zoom_fit {
-                                self.zoom_scale = eff_scale;
-                                self.zoom_fit = false;
-                            }
-                            self.pan += resp.drag_delta();
+                            panel_rect.min + egui::Vec2::new(avail.x * 0.75, avail.y * 0.5)
                         }
                     } else {
+                        panel_rect.center()
+                    };
+                    let uv_to_sdr_screen =
+                        |uv: [f32; 2], pan: egui::Vec2, iw: f32, ih: f32| -> egui::Pos2 {
+                            sdr_pane_center
+                                + pan
+                                + egui::Vec2::new((uv[0] - 0.5) * iw, (uv[1] - 0.5) * ih)
+                        };
+
+                    let mut mask_modified = false;
+                    let alt_down = ctx.input(|i| i.modifiers.alt);
+                    let primary_down = ctx.input(|i| i.pointer.primary_down());
+                    let secondary_down = ctx.input(|i| i.pointer.secondary_down());
+
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        self.dragging_split = near_split;
+                        if !near_split && active_is_gradient {
+                            if let (Some(idx), Some(pos)) =
+                                (active_mask_idx, resp.interact_pointer_pos())
+                            {
+                                if let MaskKind::LinearGradient { start, end } =
+                                    self.sdr_params.masks[idx].kind
+                                {
+                                    let p_start =
+                                        uv_to_sdr_screen(start, self.pan, pre_img_w, pre_img_h);
+                                    let p_end =
+                                        uv_to_sdr_screen(end, self.pan, pre_img_w, pre_img_h);
+                                    let p_mid = egui::Pos2::new(
+                                        (p_start.x + p_end.x) * 0.5,
+                                        (p_start.y + p_end.y) * 0.5,
+                                    );
+                                    const HIT_R: f32 = 13.0;
+                                    let uv = screen_to_uv(pos);
+                                    if pos.distance(p_start) <= HIT_R {
+                                        self.dragging_gradient_handle = Some(GradientHandle::Start);
+                                        self.gradient_drag_anchor = None;
+                                    } else if pos.distance(p_end) <= HIT_R {
+                                        self.dragging_gradient_handle = Some(GradientHandle::End);
+                                        self.gradient_drag_anchor = None;
+                                    } else if pos.distance(p_mid) <= HIT_R {
+                                        self.dragging_gradient_handle =
+                                            Some(GradientHandle::Center);
+                                        self.gradient_drag_anchor = Some((start, end, uv));
+                                    } else {
+                                        // Dragging anywhere else starts a fresh gradient from click point
+                                        if let MaskKind::LinearGradient { start: s, end: e } =
+                                            &mut self.sdr_params.masks[idx].kind
+                                        {
+                                            *s = uv;
+                                            *e = uv;
+                                        }
+                                        self.dragging_gradient_handle = Some(GradientHandle::End);
+                                        self.gradient_drag_anchor = None;
+                                        mask_modified = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if self.dragging_split {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                self.split_pos = ((pos.x - panel_rect.left()) / avail.x.max(1.0))
+                                    .clamp(0.05, 0.95);
+                            }
+                        } else {
+                            self.dragging_split = false;
+                        }
+                    } else if active_is_brush {
+                        let painting =
+                            (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
+                                && !near_split;
+                        let erasing_btn = resp.dragged_by(egui::PointerButton::Secondary)
+                            || resp.secondary_clicked();
+                        if painting || erasing_btn {
+                            if let (Some(idx), Some(pos)) =
+                                (active_mask_idx, resp.interact_pointer_pos())
+                            {
+                                let cur_uv = screen_to_uv(pos);
+                                let prev_uv = self.last_brush_uv.unwrap_or(cur_uv);
+                                let erase = erasing_btn || self.brush_erase || alt_down;
+                                if self.sdr_params.masks[idx].paint_stroke(
+                                    prev_uv,
+                                    cur_uv,
+                                    self.brush_radius,
+                                    self.brush_feather,
+                                    self.brush_flow,
+                                    erase,
+                                ) {
+                                    self.masks_gen = self.masks_gen.wrapping_add(1);
+                                    mask_modified = true;
+                                }
+                                self.last_brush_uv = Some(cur_uv);
+                            }
+                        }
+                        if !primary_down && !secondary_down {
+                            self.last_brush_uv = None;
+                        }
+                    } else if active_is_gradient {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            if let (Some(idx), Some(handle), Some(pos)) = (
+                                active_mask_idx,
+                                self.dragging_gradient_handle,
+                                resp.interact_pointer_pos(),
+                            ) {
+                                let uv = screen_to_uv(pos);
+                                if let MaskKind::LinearGradient { start, end } =
+                                    &mut self.sdr_params.masks[idx].kind
+                                {
+                                    match handle {
+                                        GradientHandle::Start => {
+                                            *start = uv;
+                                            mask_modified = true;
+                                        }
+                                        GradientHandle::End => {
+                                            *end = uv;
+                                            mask_modified = true;
+                                        }
+                                        GradientHandle::Center => {
+                                            if let Some((orig_s, orig_e, grab)) =
+                                                self.gradient_drag_anchor
+                                            {
+                                                let du = uv[0] - grab[0];
+                                                let dv = uv[1] - grab[1];
+                                                *start = [orig_s[0] + du, orig_s[1] + dv];
+                                                *end = [orig_e[0] + du, orig_e[1] + dv];
+                                                mask_modified = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !primary_down {
+                            self.dragging_gradient_handle = None;
+                            self.gradient_drag_anchor = None;
+                        }
+                    } else if resp.dragged_by(egui::PointerButton::Primary) {
+                        if self.zoom_fit {
+                            self.zoom_scale = eff_scale;
+                            self.zoom_fit = false;
+                        }
+                        self.pan += resp.drag_delta();
+                    } else {
                         self.dragging_split = false;
+                    }
+
+                    if mask_modified {
+                        self.sdr_hist_dirty = true;
+                        self.size_estimate = None;
                     }
 
                     let scale = if self.zoom_fit {
@@ -1218,6 +1476,7 @@ impl ExporterState {
                     let v_max = ((half_h - self.pan.y) / img_h) + 0.5;
 
                     // Live pixel readout under mouse cursor
+                    let aspect = img.width.max(1) as f32 / img.height.max(1) as f32;
                     if let Some(pos) = resp.hover_pos() {
                         let c = pane_local_offset(pos);
                         let u = (c.x - self.pan.x) / img_w + 0.5;
@@ -1236,7 +1495,14 @@ impl ExporterState {
                             )
                             .map(|val| val.max(0.0));
                             let lut = self.sdr_params.curve_lut();
-                            let sdr_lin = tonemap::eval_pixel(in_sdr_cs, &self.sdr_params, &lut);
+                            let sdr_lin = tonemap::eval_pixel_at(
+                                in_sdr_cs,
+                                u,
+                                v,
+                                aspect,
+                                &self.sdr_params,
+                                &lut,
+                            );
                             let w_s = self.sdr_params.sdr_primaries.luma_weights();
                             let y_s = (w_s[0] * sdr_lin[0] + w_s[1] * sdr_lin[1] + w_s[2] * sdr_lin[2])
                                 .max(0.0);
@@ -1266,15 +1532,126 @@ impl ExporterState {
                         sbs_vertical: self.sbs_vertical,
                         uv_rect: [u_min, v_min, u_max, v_max],
                     });
+                    let overlay_idx = if self.show_mask_overlay && !hold_compare {
+                        self.selected_mask
+                    } else {
+                        None
+                    };
+                    let mask_uniforms =
+                        MaskUniforms::build(&self.sdr_params.masks, overlay_idx, aspect);
                     let cb = egui_wgpu::Callback::new_paint_callback(
                         panel_rect,
                         HdrViewportCallback {
                             uniforms,
+                            mask_uniforms,
                             image_gen: self.image_gen,
+                            masks_gen: self.masks_gen,
                             image: img,
+                            masks: self.sdr_params.masks.clone(),
                         },
                     );
                     ui.painter().add(cb);
+
+                    // Draw active mask tool overlays (brush cursor or gradient handles)
+                    if let Some(idx) = active_mask_idx {
+                        let painter = ui.painter().with_clip_rect(panel_rect);
+                        match &self.sdr_params.masks[idx].kind {
+                            MaskKind::Brush { .. } => {
+                                if let Some(pos) = resp.hover_pos() {
+                                    let min_edge_px = img_w.min(img_h);
+                                    let outer_r = (self.brush_radius * min_edge_px).max(2.0);
+                                    let inner_r = outer_r * (1.0 - self.brush_feather);
+                                    let erasing = self.brush_erase || alt_down || secondary_down;
+                                    let ring_col = if erasing {
+                                        egui::Color32::from_rgb(255, 110, 110)
+                                    } else {
+                                        egui::Color32::from_rgb(245, 245, 250)
+                                    };
+                                    painter.circle_stroke(
+                                        pos,
+                                        outer_r,
+                                        egui::Stroke::new(
+                                            2.0_f32,
+                                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+                                        ),
+                                    );
+                                    painter.circle_stroke(
+                                        pos,
+                                        outer_r,
+                                        egui::Stroke::new(1.2_f32, ring_col),
+                                    );
+                                    if inner_r > 2.0 && (outer_r - inner_r) > 2.0 {
+                                        painter.circle_stroke(
+                                            pos,
+                                            inner_r,
+                                            egui::Stroke::new(
+                                                0.9_f32,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    ring_col.r(),
+                                                    ring_col.g(),
+                                                    ring_col.b(),
+                                                    150,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            MaskKind::LinearGradient { start, end } => {
+                                let p_start = uv_to_sdr_screen(*start, self.pan, img_w, img_h);
+                                let p_end = uv_to_sdr_screen(*end, self.pan, img_w, img_h);
+                                let p_mid = egui::Pos2::new(
+                                    (p_start.x + p_end.x) * 0.5,
+                                    (p_start.y + p_end.y) * 0.5,
+                                );
+                                let dir = p_end - p_start;
+                                let len = dir.length();
+                                if len > 2.0 {
+                                    let perp = egui::Vec2::new(-dir.y / len, dir.x / len);
+                                    let guide_half = (img_w.max(img_h) * 0.5).min(420.0);
+                                    let guide_stroke = egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgba_unmultiplied(235, 240, 255, 115),
+                                    );
+                                    painter.line_segment(
+                                        [p_start - perp * guide_half, p_start + perp * guide_half],
+                                        guide_stroke,
+                                    );
+                                    painter.line_segment(
+                                        [p_end - perp * guide_half, p_end + perp * guide_half],
+                                        guide_stroke,
+                                    );
+                                }
+                                painter.line_segment(
+                                    [p_start, p_end],
+                                    egui::Stroke::new(
+                                        2.2_f32,
+                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                                    ),
+                                );
+                                painter.line_segment(
+                                    [p_start, p_end],
+                                    egui::Stroke::new(
+                                        1.2_f32,
+                                        egui::Color32::from_rgb(230, 240, 255),
+                                    ),
+                                );
+                                // Start (100%), Center (move), End (0%) handles
+                                let draw_handle =
+                                    |p: egui::Pos2, r: f32, fill: egui::Color32| {
+                                        painter.circle_filled(p, r, fill);
+                                        painter.circle_stroke(
+                                            p,
+                                            r,
+                                            egui::Stroke::new(1.4_f32, egui::Color32::from_gray(20)),
+                                        );
+                                    };
+                                draw_handle(p_start, 6.5, egui::Color32::from_rgb(95, 220, 145));
+                                draw_handle(p_mid, 5.0, egui::Color32::from_rgb(130, 195, 255));
+                                draw_handle(p_end, 6.5, egui::Color32::from_rgb(245, 245, 250));
+                            }
+                        }
+                    }
 
                     // Subtle floating corner badges for clear HDR/SDR orientation
                     let draw_badge = |pos: egui::Pos2, text: &str| {
@@ -1366,6 +1743,313 @@ impl ExporterState {
                 });
             self.show_licenses = open;
         }
+    }
+
+    /// Renders the experimental local masks section in the right control panel.
+    /// Returns `true` if any mask parameter or geometry changed.
+    fn draw_masks_section(&mut self, ui: &mut egui::Ui, s: &Strings) -> bool {
+        let mut changed = false;
+        let can_add = self.image.is_some() && self.sdr_params.masks.len() < MAX_MASKS;
+        let header_title = if self.sdr_params.masks.is_empty() {
+            s.sec_masks.to_string()
+        } else {
+            format!("{} ({})", s.sec_masks, self.sdr_params.masks.len())
+        };
+
+        egui::CollapsingHeader::new(egui::RichText::new(header_title).strong())
+            .id_salt("sec_masks")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can_add, egui::Button::new(s.mask_add_brush))
+                        .clicked()
+                    {
+                        if let Some(img) = &self.image {
+                            let id = self.next_mask_id;
+                            self.next_mask_id += 1;
+                            let name = format!("{} {id}", s.mask_brush_name);
+                            self.sdr_params
+                                .masks
+                                .push(MaskLayer::new_brush(id, name, img.width, img.height));
+                            self.selected_mask = Some(self.sdr_params.masks.len() - 1);
+                            self.mask_edit_active = true;
+                            self.show_mask_overlay = true;
+                            self.brush_erase = false;
+                            self.masks_gen = self.masks_gen.wrapping_add(1);
+                            changed = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(can_add, egui::Button::new(s.mask_add_gradient))
+                        .clicked()
+                    {
+                        let id = self.next_mask_id;
+                        self.next_mask_id += 1;
+                        let name = format!("{} {id}", s.mask_gradient_name);
+                        self.sdr_params
+                            .masks
+                            .push(MaskLayer::new_linear_gradient(id, name));
+                        self.selected_mask = Some(self.sdr_params.masks.len() - 1);
+                        self.mask_edit_active = true;
+                        self.show_mask_overlay = true;
+                        self.masks_gen = self.masks_gen.wrapping_add(1);
+                        changed = true;
+                    }
+                });
+
+                if self.sdr_params.masks.is_empty() {
+                    return;
+                }
+
+                ui.add_space(4.0);
+                let mut remove_idx: Option<usize> = None;
+                for i in 0..self.sdr_params.masks.len() {
+                    let is_sel = self.selected_mask == Some(i);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.sdr_params.masks[i].enabled, "")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let prefix = if self.sdr_params.masks[i].is_brush() {
+                            "●"
+                        } else {
+                            "◧"
+                        };
+                        let lbl = format!("{prefix} {}", self.sdr_params.masks[i].name);
+                        if ui.selectable_label(is_sel, lbl).clicked() {
+                            self.selected_mask = Some(i);
+                            self.mask_edit_active = true;
+                            self.last_brush_uv = None;
+                            self.dragging_gradient_handle = None;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text(s.mask_delete_tip)
+                                .clicked()
+                            {
+                                remove_idx = Some(i);
+                            }
+                            let inv = self.sdr_params.masks[i].inverted;
+                            if ui
+                                .selectable_label(inv, "◐")
+                                .on_hover_text(s.mask_invert_tip)
+                                .clicked()
+                            {
+                                self.sdr_params.masks[i].inverted = !inv;
+                                changed = true;
+                            }
+                        });
+                    });
+                }
+
+                if let Some(rm) = remove_idx {
+                    self.sdr_params.masks.remove(rm);
+                    self.masks_gen = self.masks_gen.wrapping_add(1);
+                    self.last_brush_uv = None;
+                    self.dragging_gradient_handle = None;
+                    if self.sdr_params.masks.is_empty() {
+                        self.selected_mask = None;
+                        self.mask_edit_active = false;
+                    } else if let Some(sel) = self.selected_mask {
+                        if sel == rm {
+                            self.selected_mask = Some(rm.min(self.sdr_params.masks.len() - 1));
+                        } else if sel > rm {
+                            self.selected_mask = Some(sel - 1);
+                        }
+                    }
+                    changed = true;
+                }
+
+                let Some(sel) = self
+                    .selected_mask
+                    .filter(|&i| i < self.sdr_params.masks.len())
+                else {
+                    return;
+                };
+
+                ui.add_space(4.0);
+                ui.separator();
+
+                // Active mask controls (overlay, edit toggle, opacity)
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_mask_overlay, s.mask_overlay)
+                        .on_hover_text(s.mask_overlay_tip);
+                    ui.checkbox(&mut self.mask_edit_active, s.mask_edit_toggle)
+                        .on_hover_text(s.mask_edit_toggle_tip);
+                });
+
+                let mut op_pct = self.sdr_params.masks[sel].opacity * 100.0;
+                if Self::param_slider(
+                    ui,
+                    s,
+                    s.mask_opacity,
+                    &mut op_pct,
+                    0.0..=100.0,
+                    100.0,
+                    false,
+                    s.mask_opacity,
+                ) {
+                    self.sdr_params.masks[sel].opacity = (op_pct / 100.0).clamp(0.0, 1.0);
+                    changed = true;
+                }
+
+                // Tool-specific controls
+                if self.sdr_params.masks[sel].is_brush() {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.brush_erase, false, s.mask_brush_paint);
+                        ui.selectable_value(&mut self.brush_erase, true, s.mask_brush_erase);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(s.mask_brush_clear).clicked()
+                                && self.sdr_params.masks[sel].clear_brush()
+                            {
+                                self.masks_gen = self.masks_gen.wrapping_add(1);
+                                changed = true;
+                            }
+                        });
+                    });
+                    let mut size_pct = self.brush_radius * 100.0;
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_brush_size,
+                        &mut size_pct,
+                        0.8..=45.0,
+                        8.0,
+                        false,
+                        s.mask_brush_size,
+                    ) {
+                        self.brush_radius = (size_pct / 100.0).clamp(0.008, 0.45);
+                    }
+                    let mut feather_pct = self.brush_feather * 100.0;
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_brush_feather,
+                        &mut feather_pct,
+                        0.0..=100.0,
+                        50.0,
+                        false,
+                        s.mask_brush_feather,
+                    ) {
+                        self.brush_feather = (feather_pct / 100.0).clamp(0.0, 1.0);
+                    }
+                    let mut flow_pct = self.brush_flow * 100.0;
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_brush_flow,
+                        &mut flow_pct,
+                        5.0..=100.0,
+                        70.0,
+                        false,
+                        s.mask_brush_flow,
+                    ) {
+                        self.brush_flow = (flow_pct / 100.0).clamp(0.05, 1.0);
+                    }
+                    ui.label(
+                        egui::RichText::new(s.mask_brush_hint)
+                            .small()
+                            .color(egui::Color32::from_gray(145)),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.small_button(s.mask_grad_reverse).clicked()
+                            && self.sdr_params.masks[sel].reverse_gradient()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(s.mask_grad_hint)
+                            .small()
+                            .color(egui::Color32::from_gray(145)),
+                    );
+                }
+
+                // Local adjustment sliders
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(s.mask_local_adj).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let non_neutral = !self.sdr_params.masks[sel].adjustments.is_neutral();
+                        if ui
+                            .add_enabled(non_neutral, egui::Button::new("↺").small().frame(false))
+                            .on_hover_text(s.mask_reset_adj_tip)
+                            .clicked()
+                        {
+                            self.sdr_params.masks[sel].adjustments.reset();
+                            changed = true;
+                        }
+                    });
+                });
+
+                let adj = &mut self.sdr_params.masks[sel].adjustments;
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_exposure,
+                    &mut adj.exposure_ev,
+                    -4.0..=4.0,
+                    0.0,
+                    false,
+                    s.sl_exposure_tip,
+                );
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_highlights,
+                    &mut adj.highlights,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_highlights_tip,
+                );
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_shadows,
+                    &mut adj.shadows,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_shadows_tip,
+                );
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_contrast,
+                    &mut adj.contrast,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_contrast_tip,
+                );
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_vibrance,
+                    &mut adj.vibrance,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_vibrance_tip,
+                );
+                changed |= Self::param_slider(
+                    ui,
+                    s,
+                    s.sl_saturation,
+                    &mut adj.saturation,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_saturation_tip,
+                );
+            });
+        changed
     }
 
     fn draw_dual_histogram(&self, ui: &mut egui::Ui, s: &Strings) {

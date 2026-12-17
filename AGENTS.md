@@ -10,7 +10,7 @@ und Web-Export als **Ultra-HDR-JPEG** oder **HDR-AVIF (`tmap`)** mit **ISO-21496
 - Code, Kommentare, Identifikatoren, Commit-Messages auf **Englisch**.
 - **Reine Rust-Crates mit permissiven Lizenzen bevorzugen** (MIT / Apache-2.0 / BSD; keine C-Toolchain, kein GPL/LGPL im Default-Build).
 - HEIF/HEIC-Support ist nicht erforderlich.
-- Input-Farbräume inkl. **sRGB**, **Display P3**, **BT.2020**, **Adobe RGB** und **ProPhoto / ROMM RGB** (mit Bradford D50→D65) müssen unterstützt werden.
+- Input-Farbräume inkl. **sRGB**, **Display P3**, **BT.2020**, **Adobe RGB**, **ProPhoto / ROMM RGB** (Bradford D50→D65) und **ACEScg** (Bradford D60→D65) müssen unterstützt werden.
 
 ## Architektur
 - `src/hdr_image.rs` – Internes lineares `HdrImage` (`Vec<[f32; 3]>`, `1.0` = SDR-Weiss 203 cd/m², `ColorPrimaries`)

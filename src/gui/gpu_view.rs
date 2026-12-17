@@ -2,6 +2,7 @@
 
 use crate::colorspace::ColorPrimaries;
 use crate::hdr_image::HdrImage;
+use crate::masks::{brush_mask_dimensions, MaskKind, MaskLayer, MAX_MASKS};
 use crate::tonemap::{SdrParams, ToneMapper};
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -140,14 +141,105 @@ impl HdrUniforms {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuMaskEntry {
+    /// 0 = LinearGradient, 1 = Brush
+    pub kind: u32,
+    /// bit 0 = enabled, bit 1 = inverted
+    pub flags: u32,
+    /// Texture2DArray layer index for Brush masks (0..MAX_MASKS-1)
+    pub layer_idx: u32,
+    pub opacity: f32,
+
+    /// (start.x, start.y, end.x, end.y) in normalized image UV
+    pub start_end: [f32; 4],
+
+    pub exposure_ev: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub contrast: f32,
+
+    pub vibrance: f32,
+    pub saturation: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct MaskUniforms {
+    pub mask_count: u32,
+    /// `-1` = disabled, `0..MAX_MASKS-1` = show rubylith overlay for that mask
+    pub overlay_index: i32,
+    /// Image aspect ratio (`width / height`) for aspect-correct gradient isolines
+    pub aspect: f32,
+    pub _pad: f32,
+    pub masks: [GpuMaskEntry; MAX_MASKS],
+}
+
+impl MaskUniforms {
+    pub fn build(masks: &[MaskLayer], overlay_index: Option<usize>, aspect: f32) -> Self {
+        let mut entries = [GpuMaskEntry::zeroed(); MAX_MASKS];
+        let count = masks.len().min(MAX_MASKS);
+        for (i, m) in masks.iter().take(count).enumerate() {
+            let mut flags = 0u32;
+            if m.enabled {
+                flags |= 1;
+            }
+            if m.inverted {
+                flags |= 2;
+            }
+            let (kind, start_end) = match &m.kind {
+                MaskKind::LinearGradient { start, end } => {
+                    (0u32, [start[0], start[1], end[0], end[1]])
+                }
+                MaskKind::Brush { .. } => (1u32, [0.0; 4]),
+            };
+            entries[i] = GpuMaskEntry {
+                kind,
+                flags,
+                layer_idx: i as u32,
+                opacity: m.opacity.clamp(0.0, 1.0),
+                start_end,
+                exposure_ev: m.adjustments.exposure_ev,
+                highlights: m.adjustments.highlights,
+                shadows: m.adjustments.shadows,
+                contrast: m.adjustments.contrast,
+                vibrance: m.adjustments.vibrance,
+                saturation: m.adjustments.saturation,
+                _pad0: 0.0,
+                _pad1: 0.0,
+            };
+        }
+        let ov = match overlay_index {
+            Some(idx) if idx < count => idx as i32,
+            _ => -1,
+        };
+        Self {
+            mask_count: count as u32,
+            overlay_index: ov,
+            aspect: aspect.max(1e-3),
+            _pad: 0.0,
+            masks: entries,
+        }
+    }
+}
+
 /// Persistent GPU resources stored in `egui_wgpu::Renderer::callback_resources`.
 pub struct HdrGpuResources {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
+    mask_uniform_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    hdr_tex_view: wgpu::TextureView,
+    mask_tex: wgpu::Texture,
+    mask_tex_view: wgpu::TextureView,
+    mask_tex_size: (u32, u32),
     bind_group: wgpu::BindGroup,
     image_gen: u64,
+    masks_gen: u64,
 }
 
 impl HdrGpuResources {
@@ -188,6 +280,26 @@ impl HdrGpuResources {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -232,6 +344,13 @@ impl HdrGpuResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let init_mask_uniform = MaskUniforms::zeroed();
+        let mask_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mask_uniform_buf"),
+            contents: bytemuck::bytes_of(&init_mask_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hdr_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -242,7 +361,7 @@ impl HdrGpuResources {
         });
 
         // 1x1 dummy Rgba16Float texture until the first image is loaded
-        let tex_view = upload_hdr_f16_texture(
+        let hdr_tex_view = upload_hdr_f16_texture(
             device,
             queue,
             1,
@@ -254,15 +373,30 @@ impl HdrGpuResources {
                 f16::from_f32(1.0).to_bits(),
             ],
         );
-        let bind_group = create_bind_group(device, &bgl, &uniform_buf, &tex_view, &sampler);
+        let (mask_tex, mask_tex_view) = create_mask_array_texture(device, queue, 1, 1);
+        let bind_group = create_bind_group(
+            device,
+            &bgl,
+            &uniform_buf,
+            &hdr_tex_view,
+            &sampler,
+            &mask_uniform_buf,
+            &mask_tex_view,
+        );
 
         Self {
             pipeline,
             bgl,
             uniform_buf,
+            mask_uniform_buf,
             sampler,
+            hdr_tex_view,
+            mask_tex,
+            mask_tex_view,
+            mask_tex_size: (1, 1),
             bind_group,
             image_gen: 0,
+            masks_gen: 0,
         }
     }
 
@@ -304,10 +438,145 @@ impl HdrGpuResources {
             half_data.push(one);
         }
         let view = upload_hdr_f16_texture(device, queue, src.width, src.height, &half_data);
-        self.bind_group =
-            create_bind_group(device, &self.bgl, &self.uniform_buf, &view, &self.sampler);
+        self.hdr_tex_view = view;
+        self.bind_group = create_bind_group(
+            device,
+            &self.bgl,
+            &self.uniform_buf,
+            &self.hdr_tex_view,
+            &self.sampler,
+            &self.mask_uniform_buf,
+            &self.mask_tex_view,
+        );
         self.image_gen = gen_id;
     }
+
+    pub fn upload_masks_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        masks_gen: u64,
+        img_width: u32,
+        img_height: u32,
+        masks: &[MaskLayer],
+    ) {
+        if self.masks_gen == masks_gen {
+            return;
+        }
+        let has_brush = masks.iter().any(|m| m.is_brush());
+        if has_brush {
+            let target_size = brush_mask_dimensions(img_width, img_height);
+            if self.mask_tex_size != target_size {
+                let (tex, view) =
+                    create_mask_array_texture(device, queue, target_size.0, target_size.1);
+                self.mask_tex = tex;
+                self.mask_tex_view = view;
+                self.mask_tex_size = target_size;
+                self.bind_group = create_bind_group(
+                    device,
+                    &self.bgl,
+                    &self.uniform_buf,
+                    &self.hdr_tex_view,
+                    &self.sampler,
+                    &self.mask_uniform_buf,
+                    &self.mask_tex_view,
+                );
+            }
+            for (i, m) in masks.iter().take(MAX_MASKS).enumerate() {
+                if let MaskKind::Brush {
+                    width,
+                    height,
+                    data,
+                } = &m.kind
+                {
+                    if (*width, *height) == self.mask_tex_size
+                        && data.len() == (*width as usize) * (*height as usize)
+                    {
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.mask_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: 0,
+                                    y: 0,
+                                    z: i as u32,
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            data,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(*width),
+                                rows_per_image: Some(*height),
+                            },
+                            wgpu::Extent3d {
+                                width: *width,
+                                height: *height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.masks_gen = masks_gen;
+    }
+}
+
+fn create_mask_array_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: MAX_MASKS as u32,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("brush_mask_array_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let zeros = vec![0u8; (w as usize) * (h as usize)];
+    for layer in 0..MAX_MASKS as u32 {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &zeros,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (tex, view)
 }
 
 fn upload_hdr_f16_texture(
@@ -356,6 +625,8 @@ fn create_bind_group(
     uniform_buf: &wgpu::Buffer,
     tex_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    mask_uniform_buf: &wgpu::Buffer,
+    mask_tex_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("hdr_pass_bg"),
@@ -373,6 +644,14 @@ fn create_bind_group(
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: mask_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(mask_tex_view),
+            },
         ],
     })
 }
@@ -380,8 +659,11 @@ fn create_bind_group(
 /// `egui_wgpu::CallbackTrait` invoked inside the central viewport rect.
 pub struct HdrViewportCallback {
     pub uniforms: HdrUniforms,
+    pub mask_uniforms: MaskUniforms,
     pub image_gen: u64,
+    pub masks_gen: u64,
     pub image: Arc<HdrImage>,
+    pub masks: Vec<MaskLayer>,
 }
 
 impl egui_wgpu::CallbackTrait for HdrViewportCallback {
@@ -395,7 +677,20 @@ impl egui_wgpu::CallbackTrait for HdrViewportCallback {
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(res) = callback_resources.get_mut::<HdrGpuResources>() {
             res.upload_if_needed(device, queue, self.image_gen, &self.image);
+            res.upload_masks_if_needed(
+                device,
+                queue,
+                self.masks_gen,
+                self.image.width,
+                self.image.height,
+                &self.masks,
+            );
             queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&self.uniforms));
+            queue.write_buffer(
+                &res.mask_uniform_buf,
+                0,
+                bytemuck::bytes_of(&self.mask_uniforms),
+            );
         }
         Vec::new()
     }

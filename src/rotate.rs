@@ -40,6 +40,35 @@ where
     }
 }
 
+/// Apply EXIF orientation (1..=8) to a flat linear RGB `f32` pixel buffer.
+pub fn orient_rgb_f32(w: u32, h: u32, px: Vec<[f32; 3]>, orient: u16) -> (u32, u32, Vec<[f32; 3]>) {
+    if !(2..=8).contains(&orient) {
+        return (w, h, px);
+    }
+    let (nw, nh) = if matches!(orient, 5..=8) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut out = vec![[0.0f32; 3]; (nw as usize) * (nh as usize)];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orient {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            out[(dy * nw + dx) as usize] = px[(y * w + x) as usize];
+        }
+    }
+    (nw, nh, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

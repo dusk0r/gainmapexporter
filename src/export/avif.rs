@@ -107,7 +107,7 @@ fn colr_for_av1(primaries: ColorPrimaries) -> Vec<u8> {
         // ravif writes BT.709/sRGB (1, 13, 6) into the AV1 sequence header;
         // signal wider primaries on the base AV1 item via an ICC (`prof`) `colr` box
         // so strict AVIF decoders never reject an `nclx` vs. AV1 header mismatch.
-        let icc = crate::export::jpeg::build_matrix_icc(primaries);
+        let icc = crate::colorspace::build_matrix_icc(primaries);
         let mut p = Vec::with_capacity(4 + icc.len());
         p.extend_from_slice(b"prof");
         p.extend_from_slice(&icc);

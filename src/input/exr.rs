@@ -1,8 +1,8 @@
 //! Pure-Rust OpenEXR loader (`exr` crate, BSD-3-Clause) with chromaticities detection.
 
 use crate::colorspace::{
-    ColorPrimaries, ADOBE_RGB_PRIMARIES_XY, BT2020_PRIMARIES_XY, P3_PRIMARIES_XY,
-    PROPHOTO_PRIMARIES_XY,
+    ColorPrimaries, ACESCG_PRIMARIES_XY, ADOBE_RGB_PRIMARIES_XY, BT2020_PRIMARIES_XY,
+    P3_PRIMARIES_XY, PROPHOTO_PRIMARIES_XY,
 };
 use crate::hdr_image::HdrImage;
 use exr::prelude::*;
@@ -16,6 +16,8 @@ fn match_primaries(red: [f32; 2], green: [f32; 2]) -> (ColorPrimaries, &'static 
     let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.02 && (a[1] - b[1]).abs() < 0.02;
     if close(red, P3_PRIMARIES_XY[0]) && close(green, P3_PRIMARIES_XY[1]) {
         (ColorPrimaries::DisplayP3, "Display P3 (EXR)")
+    } else if close(red, ACESCG_PRIMARIES_XY[0]) && close(green, ACESCG_PRIMARIES_XY[1]) {
+        (ColorPrimaries::AcesCg, "ACEScg (EXR)")
     } else if close(red, BT2020_PRIMARIES_XY[0]) && close(green, BT2020_PRIMARIES_XY[1]) {
         (ColorPrimaries::Bt2020, "BT.2020 (EXR)")
     } else if close(red, PROPHOTO_PRIMARIES_XY[0]) && close(green, PROPHOTO_PRIMARIES_XY[1]) {

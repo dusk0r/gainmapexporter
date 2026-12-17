@@ -95,7 +95,7 @@ pub fn decode(name: &str, data: &[u8]) -> Result<HdrImage, String> {
         .find(|c| &c.ctype == b"eXIf")
         .and_then(|c| exif::orientation_from_tiff(&c.data))
         .unwrap_or(1);
-    let (final_w, final_h, final_px) = orient_hdr(width, height, pixels, orient);
+    let (final_w, final_h, final_px) = crate::rotate::orient_rgb_f32(width, height, pixels, orient);
 
     let tf_name = match transfer {
         HdrTransfer::Pq => "PQ",
@@ -111,32 +111,4 @@ pub fn decode(name: &str, data: &[u8]) -> Result<HdrImage, String> {
         source_color_space: cs_label.or_else(|| Some(primaries.short_label().to_string())),
         is_sdr_only: false,
     })
-}
-
-fn orient_hdr(w: u32, h: u32, px: Vec<[f32; 3]>, orient: u16) -> (u32, u32, Vec<[f32; 3]>) {
-    if orient <= 1 || orient > 8 {
-        return (w, h, px);
-    }
-    let (nw, nh) = if matches!(orient, 5..=8) {
-        (h, w)
-    } else {
-        (w, h)
-    };
-    let mut out = vec![[0.0f32; 3]; (nw as usize) * (nh as usize)];
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match orient {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (h - 1 - y, x),
-                7 => (h - 1 - y, w - 1 - x),
-                8 => (y, w - 1 - x),
-                _ => (x, y),
-            };
-            out[(dy * nw + dx) as usize] = px[(y * w + x) as usize];
-        }
-    }
-    (nw, nh, out)
 }

@@ -3,6 +3,7 @@
 use crate::colorspace::ColorPrimaries;
 use crate::gainmap::{linear_to_srgb, srgb_to_linear};
 use crate::hdr_image::{HdrImage, HdrStats};
+use crate::masks::MaskLayer;
 use image::{Rgb, RgbImage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,8 @@ pub struct SdrParams {
     pub curve_points: Vec<(f32, f32)>,
     /// Target primaries of the SDR base image (`Srgb` or `DisplayP3`).
     pub sdr_primaries: ColorPrimaries,
+    /// Optional local adjustment mask layers (brush / linear gradient).
+    pub masks: Vec<MaskLayer>,
 }
 
 impl Default for SdrParams {
@@ -79,6 +82,7 @@ impl Default for SdrParams {
             white_point: 4.0,
             curve_points: vec![(0.0, 0.0), (1.0, 1.0)],
             sdr_primaries: ColorPrimaries::Srgb,
+            masks: Vec::new(),
         }
     }
 }
@@ -293,31 +297,46 @@ fn tonemap_reinhard_per_channel(rgb: [f32; 3], white_point: f32) -> [f32; 3] {
     })
 }
 
-/// Apply tone mapping and SDR adjustments to a single linear RGB pixel in `params.sdr_primaries`.
+/// Effective per-pixel scalar parameters after combining global `SdrParams` with local masks.
+#[derive(Clone, Copy)]
+struct EffectiveLocalParams {
+    exposure_ev: f32,
+    highlights: f32,
+    shadows: f32,
+    contrast: f32,
+    vibrance: f32,
+    saturation: f32,
+}
+
 #[inline]
-pub fn eval_pixel(rgb: [f32; 3], params: &SdrParams, curve_lut: &[f32; 256]) -> [f32; 3] {
+fn eval_pixel_with_local(
+    rgb: [f32; 3],
+    params: &SdrParams,
+    eff: EffectiveLocalParams,
+    curve_lut: &[f32; 256],
+) -> [f32; 3] {
     let luma_w = params.sdr_primaries.luma_weights();
-    let exp_mul = 2f32.powf(params.exposure_ev);
+    let exp_mul = 2f32.powf(eff.exposure_ev);
     let mut c = rgb.map(|v| (v * exp_mul).max(0.0));
 
     // Shadows / Highlights adjustment in linear luminance domain
-    if params.shadows.abs() > 1e-4 || params.highlights.abs() > 1e-4 {
+    if eff.shadows.abs() > 1e-4 || eff.highlights.abs() > 1e-4 {
         let y = (luma_w[0] * c[0] + luma_w[1] * c[1] + luma_w[2] * c[2]).max(1e-6);
         let shadow_w = (1.0 / (1.0 + y * 5.0)).powi(2);
         let high_w = (y / (y + 0.6)).powi(2);
-        let adj_ev = params.shadows * 1.5 * shadow_w + params.highlights * 1.5 * high_w;
+        let adj_ev = eff.shadows * 1.5 * shadow_w + eff.highlights * 1.5 * high_w;
         let mul = 2f32.powf(adj_ev);
         c = c.map(|v| v * mul);
     }
 
     // Contrast around 18% linear mid-gray
-    if (params.contrast - 1.0).abs() > 1e-4 {
+    if (eff.contrast - 1.0).abs() > 1e-4 {
         const PIVOT: f32 = 0.18;
         c = c.map(|v| {
             if v <= 1e-6 {
                 0.0
             } else {
-                PIVOT * (v / PIVOT).powf(params.contrast)
+                PIVOT * (v / PIVOT).powf(eff.contrast)
             }
         });
     }
@@ -362,17 +381,17 @@ pub fn eval_pixel(rgb: [f32; 3], params: &SdrParams, curve_lut: &[f32; 256]) -> 
     };
 
     // Vibrance + Saturation in linear space
-    if (params.saturation - 1.0).abs() > 1e-4 || params.vibrance.abs() > 1e-4 {
+    if (eff.saturation - 1.0).abs() > 1e-4 || eff.vibrance.abs() > 1e-4 {
         let y = luma_w[0] * mapped[0] + luma_w[1] * mapped[1] + luma_w[2] * mapped[2];
         let max_c = mapped[0].max(mapped[1]).max(mapped[2]);
         let min_c = mapped[0].min(mapped[1]).min(mapped[2]);
         let cur_sat = (max_c - min_c).clamp(0.0, 1.0);
-        let vib_mul = (1.0 + params.vibrance * (1.0 - (cur_sat * 1.6).min(1.0))).max(0.0);
-        let total_sat = params.saturation * vib_mul;
+        let vib_mul = (1.0 + eff.vibrance * (1.0 - (cur_sat * 1.6).min(1.0))).max(0.0);
+        let total_sat = eff.saturation * vib_mul;
         mapped = mapped.map(|v| (y + (v - y) * total_sat).clamp(0.0, 1.0));
     }
 
-    // Display-domain 5-point tone curve LUT
+    // Display-domain tone curve LUT
     mapped.map(|v| {
         let enc = linear_to_srgb(v.clamp(0.0, 1.0));
         let idx = (enc * 255.0).clamp(0.0, 255.0);
@@ -384,21 +403,81 @@ pub fn eval_pixel(rgb: [f32; 3], params: &SdrParams, curve_lut: &[f32; 256]) -> 
     })
 }
 
+/// Apply tone mapping and global SDR adjustments to a single linear RGB pixel in `params.sdr_primaries`.
+#[inline]
+pub fn eval_pixel(rgb: [f32; 3], params: &SdrParams, curve_lut: &[f32; 256]) -> [f32; 3] {
+    let eff = EffectiveLocalParams {
+        exposure_ev: params.exposure_ev,
+        highlights: params.highlights,
+        shadows: params.shadows,
+        contrast: params.contrast,
+        vibrance: params.vibrance,
+        saturation: params.saturation,
+    };
+    eval_pixel_with_local(rgb, params, eff, curve_lut)
+}
+
+/// Apply tone mapping and global + local masked SDR adjustments at normalized image UV `(u, v)`.
+#[inline]
+pub fn eval_pixel_at(
+    rgb: [f32; 3],
+    u: f32,
+    v: f32,
+    aspect: f32,
+    params: &SdrParams,
+    curve_lut: &[f32; 256],
+) -> [f32; 3] {
+    let mut eff = EffectiveLocalParams {
+        exposure_ev: params.exposure_ev,
+        highlights: params.highlights,
+        shadows: params.shadows,
+        contrast: params.contrast,
+        vibrance: params.vibrance,
+        saturation: params.saturation,
+    };
+    if !params.masks.is_empty() {
+        for m in &params.masks {
+            let w = m.sample_uv(u, v, aspect);
+            if w <= 1e-4 {
+                continue;
+            }
+            eff.exposure_ev += w * m.adjustments.exposure_ev;
+            eff.highlights += w * m.adjustments.highlights;
+            eff.shadows += w * m.adjustments.shadows;
+            eff.contrast += w * m.adjustments.contrast;
+            eff.vibrance += w * m.adjustments.vibrance;
+            eff.saturation += w * m.adjustments.saturation;
+        }
+        eff.exposure_ev = eff.exposure_ev.clamp(-8.0, 8.0);
+        eff.highlights = eff.highlights.clamp(-1.5, 1.5);
+        eff.shadows = eff.shadows.clamp(-1.5, 1.5);
+        eff.contrast = eff.contrast.clamp(0.25, 3.0);
+        eff.vibrance = eff.vibrance.clamp(-1.5, 1.5);
+        eff.saturation = eff.saturation.clamp(0.0, 3.0);
+    }
+    eval_pixel_with_local(rgb, params, eff, curve_lut)
+}
+
 /// Render an 8-bit SDR [`RgbImage`] (and its exact quantized linear RGB values) from `hdr`.
 pub fn render_sdr(hdr: &HdrImage, params: &SdrParams) -> (RgbImage, Vec<[f32; 3]>) {
     let curve_lut = params.curve_lut();
     let mut sdr_img = RgbImage::new(hdr.width, hdr.height);
     let mut sdr_lin_q = Vec::with_capacity(hdr.pixels.len());
+    let inv_w = 1.0 / hdr.width.max(1) as f32;
+    let inv_h = 1.0 / hdr.height.max(1) as f32;
+    let aspect = hdr.width.max(1) as f32 / hdr.height.max(1) as f32;
 
     for (idx, &src_rgb) in hdr.pixels.iter().enumerate() {
+        let x = (idx as u32) % hdr.width;
+        let y = (idx as u32) / hdr.width;
+        let u = (x as f32 + 0.5) * inv_w;
+        let v = (y as f32 + 0.5) * inv_h;
         let in_target =
             HdrImage::convert_rgb(src_rgb, hdr.primaries, params.sdr_primaries).map(|v| v.max(0.0));
-        let lin = eval_pixel(in_target, params, &curve_lut);
+        let lin = eval_pixel_at(in_target, u, v, aspect, params, &curve_lut);
         let r8 = (linear_to_srgb(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
         let g8 = (linear_to_srgb(lin[1].clamp(0.0, 1.0)) * 255.0).round() as u8;
         let b8 = (linear_to_srgb(lin[2].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let x = (idx as u32) % hdr.width;
-        let y = (idx as u32) / hdr.width;
         sdr_img.put_pixel(x, y, Rgb([r8, g8, b8]));
         sdr_lin_q.push([
             srgb_to_linear(r8 as f32 / 255.0),
@@ -471,6 +550,35 @@ mod tests {
         assert!(
             (s_high[0] - s_high[2]) > (s_low[0] - s_low[2]),
             "hue preservation must keep stronger chroma in bright highlights: low={s_low:?}, high={s_high:?}"
+        );
+    }
+
+    #[test]
+    fn local_mask_adjusts_only_masked_region() {
+        let mut grad = MaskLayer::new_linear_gradient(1, "Top".into());
+        grad.kind = crate::masks::MaskKind::LinearGradient {
+            start: [0.5, 0.0],
+            end: [0.5, 0.5],
+        };
+        grad.adjustments.exposure_ev = 1.5;
+
+        let base = SdrParams::default();
+        let mut masked = base.clone();
+        masked.masks.push(grad);
+        let lut = base.curve_lut();
+
+        let neutral_px = [0.18, 0.18, 0.18];
+        let unmasked_ref = eval_pixel(neutral_px, &base, &lut);
+        let top_px = eval_pixel_at(neutral_px, 0.5, 0.05, 1.5, &masked, &lut);
+        let bot_px = eval_pixel_at(neutral_px, 0.5, 0.90, 1.5, &masked, &lut);
+
+        assert!(
+            top_px[0] > unmasked_ref[0] * 1.8,
+            "masked top should be much brighter: top={top_px:?}, ref={unmasked_ref:?}"
+        );
+        assert!(
+            (bot_px[0] - unmasked_ref[0]).abs() < 1e-5,
+            "unmasked bottom should be unchanged: bot={bot_px:?}, ref={unmasked_ref:?}"
         );
     }
 }

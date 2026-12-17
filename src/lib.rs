@@ -14,6 +14,7 @@ pub mod iso21496_meta;
 pub mod isobmff;
 pub mod jpeg;
 pub mod jpeg_segments;
+pub mod masks;
 pub mod model;
 pub mod mpf;
 pub mod png;

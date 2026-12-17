@@ -1,13 +1,6 @@
 //! Core linear-light HDR image representation (`1.0` = SDR white 203 cd/m²).
 
-use crate::colorspace::{mat3_mul, ColorPrimaries, XYZ_TO_SRGB};
-
-/// CIE 1931 XYZ (D65) -> Display P3 (D65) linear 3x3 matrix (inverse of `P3_TO_XYZ`).
-pub const XYZ_TO_P3: [[f32; 3]; 3] = [
-    [2.493_497, -0.931_383_6, -0.402_710_8],
-    [-0.829_489, 1.762_664_1, 0.023_624_7],
-    [0.035_845_8, -0.076_172_4, 0.956_884_5],
-];
+use crate::colorspace::{mat3_mul, ColorPrimaries, XYZ_TO_P3, XYZ_TO_SRGB};
 
 /// SMPTE ST 2084 (PQ) EOTF: `[0, 1]` -> linear luminance relative to SDR white (`203 cd/m²`,
 /// so `10_000 cd/m²` maps to `10000 / 203 ≈ 49.26`).

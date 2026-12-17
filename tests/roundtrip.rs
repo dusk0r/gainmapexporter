@@ -211,3 +211,34 @@ fn png_16bit_pq_cicp_preserves_hdr_headroom() {
         decoded.stats().headroom_ev
     );
 }
+
+#[test]
+fn acescg_openexr_is_detected_and_preserves_white() {
+    use exr::prelude::*;
+    let mut exr_buf = std::io::Cursor::new(Vec::<u8>::new());
+    let layer = Layer::new(
+        (2, 2),
+        LayerAttributes::named("rgb"),
+        Encoding::FAST_LOSSLESS,
+        SpecificChannels::rgb(|_pos: Vec2<usize>| (1.0f32, 1.0f32, 1.0f32)),
+    );
+    let mut img = Image::from_layer(layer);
+    img.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities {
+        red: Vec2(0.713, 0.293),
+        green: Vec2(0.165, 0.830),
+        blue: Vec2(0.128, 0.044),
+        white: Vec2(0.32168, 0.33767),
+    });
+    img.write().to_buffered(&mut exr_buf).unwrap();
+
+    let decoded = input::load_from_bytes("acescg.exr", exr_buf.get_ref()).expect("ACEScg EXR");
+    assert_eq!(decoded.primaries, ColorPrimaries::AcesCg);
+    let srgb_w = HdrImage::convert_rgb(
+        decoded.pixels[0],
+        ColorPrimaries::AcesCg,
+        ColorPrimaries::Srgb,
+    );
+    for c in srgb_w {
+        assert!((c - 1.0).abs() < 1e-3, "ACEScg white -> sRGB: {srgb_w:?}");
+    }
+}

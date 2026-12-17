@@ -4,7 +4,7 @@ Rust-Desktop-App und CLI zum Exportieren von HDR-Masterbildern als weboptimierte
 
 ## Funktionen
 - **Eingabeformate:**
-  - **OpenEXR (`.exr`)** – 16-Bit Half-Float & 32-Bit Float linear (inkl. `chromaticities`-Erkennung für sRGB/Rec.709, Display P3, BT.2020, Adobe RGB, ProPhoto/ROMM RGB)
+  - **OpenEXR (`.exr`)** – 16-Bit Half-Float & 32-Bit Float linear (inkl. `chromaticities`-Erkennung für sRGB/Rec.709, Display P3, BT.2020, Adobe RGB, ProPhoto/ROMM RGB & ACEScg)
   - **16-Bit HDR-PNG (`.png`)** – Rec.2100 / Display P3 mit PQ (ST 2084) oder HLG (`cICP` / `iCCP`) sowie Android Gain-Map-PNG (`gmAP`/`gdAT`)
   - **TIFF (`.tif`/`.tiff`)** – 32-Bit Float linear & 16-Bit PQ/ICC
   - **Ultra-HDR JPEG (`.jpg`/`.jpeg`)** – Re-Encoding & Web-Skalierung bestehender Ultra-HDR-Bilder

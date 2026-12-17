@@ -20,6 +20,9 @@ pub const ADOBE_RGB_LUMA: [f32; 3] = [0.297_376_9, 0.627_349_1, 0.075_274_1];
 /// ProPhoto RGB (ROMM RGB, Bradford-adapted D50 -> D65) linear luminance weights.
 pub const PROPHOTO_LUMA: [f32; 3] = [0.268_338, 0.715_126_8, 0.016_535_2];
 
+/// ACEScg (AP1, Bradford-adapted D60 -> D65) linear luminance weights.
+pub const ACESCG_LUMA: [f32; 3] = [0.267_687_3, 0.674_337_1, 0.057_975_5];
+
 /// Display P3 (D65) linear -> sRGB linear 3x3 matrix.
 pub const P3_TO_SRGB: [[f32; 3]; 3] = [
     [1.224_940_2, -0.224_940_18, 0.0],
@@ -53,6 +56,13 @@ pub const PROPHOTO_TO_SRGB: [[f32; 3]; 3] = [
     [2.034_076, -0.727_334_2, -0.306_742],
     [-0.228_813_1, 1.231_730_2, -0.002_916_7],
     [-0.008_569_7, -0.153_286_7, 1.161_856_3],
+];
+
+/// ACEScg (AP1, Bradford-adapted D60 -> D65) linear -> sRGB linear 3x3 matrix.
+pub const ACESCG_TO_SRGB: [[f32; 3]; 3] = [
+    [1.704_866_2, -0.621_629_6, -0.083_236_5],
+    [-0.130_263_8, 1.140_807_2, -0.010_543_5],
+    [-0.024_011, -0.128_990_5, 1.153_001_4],
 ];
 
 /// sRGB (D65) linear -> CIE 1931 XYZ 3x3 matrix.
@@ -90,11 +100,25 @@ pub const PROPHOTO_TO_XYZ: [[f32; 3]; 3] = [
     [0.003_910_1, -0.012_918_7, 1.097_838_7],
 ];
 
+/// ACEScg (AP1, Bradford-adapted D60 -> D65) linear -> CIE 1931 XYZ (D65).
+pub const ACESCG_TO_XYZ: [[f32; 3]; 3] = [
+    [0.652_271_4, 0.128_255_5, 0.169_943_1],
+    [0.267_687_3, 0.674_337_1, 0.057_975_5],
+    [-0.005_382_4, 0.001_376_4, 1.092_836],
+];
+
 /// CIE 1931 XYZ (D65) -> sRGB linear 3x3 matrix.
 pub const XYZ_TO_SRGB: [[f32; 3]; 3] = [
     [3.240_454_2, -1.537_138_5, -0.498_531_4],
     [-0.969_266, 1.876_010_8, 0.041_556],
     [0.055_643_4, -0.204_025_9, 1.057_225_2],
+];
+
+/// CIE 1931 XYZ (D65) -> Display P3 (D65) linear 3x3 matrix (inverse of `P3_TO_XYZ`).
+pub const XYZ_TO_P3: [[f32; 3]; 3] = [
+    [2.493_497, -0.931_383_6, -0.402_710_8],
+    [-0.829_489, 1.762_664_1, 0.023_624_7],
+    [0.035_845_8, -0.076_172_4, 0.956_884_5],
 ];
 
 /// CIE 1931 xy primary vertices `[R, G, B]` for standard color spaces.
@@ -104,6 +128,7 @@ pub const BT2020_PRIMARIES_XY: [[f32; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], 
 pub const ADOBE_RGB_PRIMARIES_XY: [[f32; 2]; 3] = [[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]];
 pub const PROPHOTO_PRIMARIES_XY: [[f32; 2]; 3] =
     [[0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001]];
+pub const ACESCG_PRIMARIES_XY: [[f32; 2]; 3] = [[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]];
 /// CIE D65 white point in xy coordinates.
 pub const D65_WHITE_XY: [f32; 2] = [0.3127, 0.3290];
 
@@ -191,6 +216,7 @@ pub enum ColorPrimaries {
     Bt2020,
     AdobeRgb,
     ProPhotoRgb,
+    AcesCg,
 }
 
 impl ColorPrimaries {
@@ -202,12 +228,14 @@ impl ColorPrimaries {
             ColorPrimaries::Bt2020 => "BT.2020",
             ColorPrimaries::AdobeRgb => "Adobe RGB",
             ColorPrimaries::ProPhotoRgb => "ProPhoto",
+            ColorPrimaries::AcesCg => "ACEScg",
         }
     }
 
     /// Infer primaries from a color space description string.
     pub fn from_description(desc: Option<&str>) -> Self {
         match desc {
+            Some(s) if is_acescg(s) => ColorPrimaries::AcesCg,
             Some(s) if is_prophoto_rgb(s) => ColorPrimaries::ProPhotoRgb,
             Some(s) if is_adobe_rgb(s) => ColorPrimaries::AdobeRgb,
             Some(s) if is_bt2020(s) => ColorPrimaries::Bt2020,
@@ -222,9 +250,10 @@ impl ColorPrimaries {
         match self {
             ColorPrimaries::AdobeRgb => TransferFunction::AdobeRgb22,
             ColorPrimaries::ProPhotoRgb => TransferFunction::ProPhoto18,
-            ColorPrimaries::Srgb | ColorPrimaries::DisplayP3 | ColorPrimaries::Bt2020 => {
-                TransferFunction::Srgb
-            }
+            ColorPrimaries::Srgb
+            | ColorPrimaries::DisplayP3
+            | ColorPrimaries::Bt2020
+            | ColorPrimaries::AcesCg => TransferFunction::Srgb,
         }
     }
 
@@ -237,6 +266,7 @@ impl ColorPrimaries {
             ColorPrimaries::Bt2020 => BT2020_LUMA,
             ColorPrimaries::AdobeRgb => ADOBE_RGB_LUMA,
             ColorPrimaries::ProPhotoRgb => PROPHOTO_LUMA,
+            ColorPrimaries::AcesCg => ACESCG_LUMA,
         }
     }
 
@@ -250,6 +280,7 @@ impl ColorPrimaries {
             ColorPrimaries::Bt2020 => mat3_mul(&BT2020_TO_SRGB, rgb),
             ColorPrimaries::AdobeRgb => mat3_mul(&ADOBE_RGB_TO_SRGB, rgb),
             ColorPrimaries::ProPhotoRgb => mat3_mul(&PROPHOTO_TO_SRGB, rgb),
+            ColorPrimaries::AcesCg => mat3_mul(&ACESCG_TO_SRGB, rgb),
         }
     }
 
@@ -262,8 +293,15 @@ impl ColorPrimaries {
             ColorPrimaries::Bt2020 => mat3_mul(&BT2020_TO_XYZ, rgb),
             ColorPrimaries::AdobeRgb => mat3_mul(&ADOBE_RGB_TO_XYZ, rgb),
             ColorPrimaries::ProPhotoRgb => mat3_mul(&PROPHOTO_TO_XYZ, rgb),
+            ColorPrimaries::AcesCg => mat3_mul(&ACESCG_TO_XYZ, rgb),
         }
     }
+}
+
+/// True if a color space label identifies ACEScg (AP1).
+pub fn is_acescg(desc: &str) -> bool {
+    let up = desc.to_ascii_uppercase();
+    up.contains("ACESCG") || up.contains("ACES CG") || up.contains("AP1")
 }
 
 /// True if a color space label identifies Display P3 / DCI-P3.
@@ -522,6 +560,140 @@ pub fn from_isobmff_colr(payload: &[u8]) -> Option<String> {
         b"prof" | b"rICC" => Some(format_icc(&payload[4..])),
         _ => None,
     }
+}
+
+fn s15fixed16(v: f64) -> u32 {
+    (v * 65536.0)
+        .round()
+        .clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32
+}
+
+fn xyz_tag(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(20);
+    b.extend_from_slice(b"XYZ ");
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&s15fixed16(x).to_be_bytes());
+    b.extend_from_slice(&s15fixed16(y).to_be_bytes());
+    b.extend_from_slice(&s15fixed16(z).to_be_bytes());
+    b
+}
+
+/// Build a valid ICC v2 matrix-shaper profile (`desc`, `wtpt`, `rXYZ`, `gXYZ`, `bXYZ`,
+/// `rTRC`/`gTRC`/`bTRC`, `cprt`) for embedding in JPEG (`APP2`) or AVIF (`colr` `prof`).
+pub fn build_matrix_icc(primaries: ColorPrimaries) -> Vec<u8> {
+    // D50-adapted (Bradford) PCS XYZ columns
+    let (name, r_xyz, g_xyz, b_xyz) = match primaries {
+        ColorPrimaries::DisplayP3 => (
+            "Display P3",
+            (0.515121, 0.241196, -0.001053),
+            (0.291977, 0.692245, 0.041885),
+            (0.157104, 0.066574, 0.784073),
+        ),
+        ColorPrimaries::Bt2020 => (
+            "Rec. 2020",
+            (0.673462, 0.279037, -0.001938),
+            (0.165665, 0.675339, 0.029984),
+            (0.125107, 0.045624, 0.796860),
+        ),
+        ColorPrimaries::AdobeRgb => (
+            "Adobe RGB (1998)",
+            (0.609741, 0.311111, 0.019470),
+            (0.205276, 0.625671, 0.060867),
+            (0.149185, 0.063217, 0.744568),
+        ),
+        ColorPrimaries::ProPhotoRgb => (
+            "ROMM RGB (ProPhoto)",
+            (0.797675, 0.288040, 0.000000),
+            (0.135192, 0.711874, 0.000000),
+            (0.031353, 0.000086, 0.825210),
+        ),
+        ColorPrimaries::AcesCg => (
+            "ACEScg",
+            (0.662454, 0.272229, -0.005575),
+            (0.134004, 0.674082, 0.004061),
+            (0.156188, 0.053690, 1.010339),
+        ),
+        ColorPrimaries::Srgb => (
+            "sRGB IEC61966-2.1",
+            (0.436066, 0.222488, 0.013916),
+            (0.385147, 0.716873, 0.097076),
+            (0.143066, 0.060608, 0.714096),
+        ),
+    };
+
+    let mut desc = Vec::new();
+    desc.extend_from_slice(b"desc");
+    desc.extend_from_slice(&0u32.to_be_bytes());
+    let ascii = format!("{name}\0");
+    desc.extend_from_slice(&(ascii.len() as u32).to_be_bytes());
+    desc.extend_from_slice(ascii.as_bytes());
+    desc.extend_from_slice(&[0u8; 78]);
+
+    let mut cprt = Vec::new();
+    cprt.extend_from_slice(b"text");
+    cprt.extend_from_slice(&0u32.to_be_bytes());
+    cprt.extend_from_slice(b"CC0\0");
+
+    // Simple gamma 2.2 `curv` tag (u8Fixed8Number: 2.2 * 256 = 563)
+    let mut trc = Vec::new();
+    trc.extend_from_slice(b"curv");
+    trc.extend_from_slice(&0u32.to_be_bytes());
+    trc.extend_from_slice(&1u32.to_be_bytes());
+    trc.extend_from_slice(&563u16.to_be_bytes());
+
+    let wtpt = xyz_tag(0.964203, 1.0, 0.824905); // PCS D50 illuminant
+    let r_tag = xyz_tag(r_xyz.0, r_xyz.1, r_xyz.2);
+    let g_tag = xyz_tag(g_xyz.0, g_xyz.1, g_xyz.2);
+    let b_tag = xyz_tag(b_xyz.0, b_xyz.1, b_xyz.2);
+
+    let tags: [([u8; 4], &[u8]); 9] = [
+        (*b"desc", &desc),
+        (*b"cprt", &cprt),
+        (*b"wtpt", &wtpt),
+        (*b"rXYZ", &r_tag),
+        (*b"gXYZ", &g_tag),
+        (*b"bXYZ", &b_tag),
+        (*b"rTRC", &trc),
+        (*b"gTRC", &trc),
+        (*b"bTRC", &trc),
+    ];
+
+    let header_and_table = 128 + 4 + tags.len() * 12;
+    let mut body = Vec::new();
+    let mut entries = Vec::with_capacity(tags.len());
+    for (sig, payload) in tags {
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+        let off = (header_and_table + body.len()) as u32;
+        entries.push((sig, off, payload.len() as u32));
+        body.extend_from_slice(payload);
+    }
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+
+    let total_size = (header_and_table + body.len()) as u32;
+    let mut icc = vec![0u8; 128];
+    icc[0..4].copy_from_slice(&total_size.to_be_bytes());
+    icc[8..12].copy_from_slice(&[2, 0x40, 0, 0]); // ICC v2.4
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(b"RGB ");
+    icc[20..24].copy_from_slice(b"XYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    // PCS illuminant D50 in header bytes 68..80
+    icc[68..72].copy_from_slice(&s15fixed16(0.964203).to_be_bytes());
+    icc[72..76].copy_from_slice(&s15fixed16(1.0).to_be_bytes());
+    icc[76..80].copy_from_slice(&s15fixed16(0.824905).to_be_bytes());
+
+    icc.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (sig, off, len) in entries {
+        icc.extend_from_slice(&sig);
+        icc.extend_from_slice(&off.to_be_bytes());
+        icc.extend_from_slice(&len.to_be_bytes());
+    }
+    icc.extend_from_slice(&body);
+    icc
 }
 
 #[cfg(test)]
