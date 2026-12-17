@@ -52,6 +52,16 @@ pub struct SdrParams {
     pub highlights: f32,
     /// Shadow lift/crush (`-1.0 .. +1.0`; positive lifts shadows).
     pub shadows: f32,
+    /// Display-domain white point adjustment (`-1.0 .. +1.0`; positive pushes highlights closer to SDR white).
+    pub whites: f32,
+    /// Display-domain black point adjustment (`-1.0 .. +1.0`; negative deepens blacks, positive lifts blacks).
+    pub blacks: f32,
+    /// White-balance temperature offset (`-1.0 .. +1.0`; positive = warmer, negative = cooler).
+    pub temperature: f32,
+    /// White-balance tint offset (`-1.0 .. +1.0`; positive = magenta, negative = green).
+    pub tint: f32,
+    /// Soft wide-gamut compression strength (`0.0` = hard channel clip, `1.0` = full ACES-style soft compression).
+    pub gamut_compress: f32,
     /// Saturation multiplier (`0.0 .. 2.0`).
     pub saturation: f32,
     /// Vibrance boost (`-1.0 .. +1.0`; boosts muted colors while protecting saturated ones).
@@ -76,6 +86,11 @@ impl Default for SdrParams {
             contrast: 1.0,
             highlights: 0.0,
             shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            gamut_compress: 0.75,
             saturation: 1.0,
             vibrance: 0.0,
             highlight_hue_preserve: 0.35,
@@ -306,6 +321,62 @@ struct EffectiveLocalParams {
     contrast: f32,
     vibrance: f32,
     saturation: f32,
+    temperature: f32,
+    tint: f32,
+}
+
+/// Hue-preserving ACES-style soft gamut compression for linear RGB in the target SDR primaries.
+///
+/// Colors well inside the target gamut (`d <= 0.815`) are left untouched; highly saturated and
+/// out-of-gamut colors (negative channel values after converting from P3 / BT.2020 / ProPhoto / ACEScg)
+/// are smoothly compressed toward the achromatic axis so hue and tonal gradients survive in SDR.
+#[inline]
+pub fn soft_gamut_compress(rgb: [f32; 3], strength: f32) -> [f32; 3] {
+    let clipped = rgb.map(|v| v.max(0.0));
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 1e-4 {
+        return clipped;
+    }
+    let ach = rgb[0].max(rgb[1]).max(rgb[2]);
+    if ach <= 1e-6 {
+        return [0.0; 3];
+    }
+    const THRESHOLD: f32 = 0.815;
+    const SPAN: f32 = 1.0 - THRESHOLD;
+    let compressed = rgb.map(|c| {
+        let d = (ach - c) / ach;
+        let d_out = if d <= THRESHOLD {
+            d
+        } else {
+            let excess = d - THRESHOLD;
+            THRESHOLD + SPAN * (excess / (SPAN + excess))
+        };
+        (ach * (1.0 - d_out)).max(0.0)
+    });
+    if s >= 0.9999 {
+        compressed
+    } else {
+        [
+            clipped[0] + (compressed[0] - clipped[0]) * s,
+            clipped[1] + (compressed[1] - clipped[1]) * s,
+            clipped[2] + (compressed[2] - clipped[2]) * s,
+        ]
+    }
+}
+
+/// Apply display-domain black/white endpoint anchoring (`e` in `[0, 1]`).
+/// Exact identity when `whites == 0.0 && blacks == 0.0`.
+#[inline]
+fn apply_whites_blacks(e: f32, whites: f32, blacks: f32) -> f32 {
+    if whites.abs() <= 1e-4 && blacks.abs() <= 1e-4 {
+        return e;
+    }
+    let lo = (-blacks).max(0.0) * 0.14;
+    let lift = blacks.max(0.0) * 0.12;
+    let hi = 1.0 - whites.max(0.0) * 0.22;
+    let cap = 1.0 + whites.min(0.0) * 0.18;
+    let stretched = ((e - lo) / (hi - lo).max(0.05)).clamp(0.0, 1.0);
+    (lift + stretched * (cap - lift)).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -316,8 +387,18 @@ fn eval_pixel_with_local(
     curve_lut: &[f32; 256],
 ) -> [f32; 3] {
     let luma_w = params.sdr_primaries.luma_weights();
+    let in_gamut = soft_gamut_compress(rgb, params.gamut_compress);
     let exp_mul = 2f32.powf(eff.exposure_ev);
-    let mut c = rgb.map(|v| (v * exp_mul).max(0.0));
+    let mut c = in_gamut.map(|v| (v * exp_mul).max(0.0));
+
+    // Luminance-neutral linear white-balance adjustment (temperature & tint)
+    if eff.temperature.abs() > 1e-4 || eff.tint.abs() > 1e-4 {
+        let r_g = 2f32.powf(eff.temperature * 0.35 + eff.tint * 0.15);
+        let g_g = 2f32.powf(-eff.tint * 0.25);
+        let b_g = 2f32.powf(-eff.temperature * 0.35 + eff.tint * 0.15);
+        let norm = 1.0 / (luma_w[0] * r_g + luma_w[1] * g_g + luma_w[2] * b_g).max(1e-4);
+        c = [c[0] * r_g * norm, c[1] * g_g * norm, c[2] * b_g * norm];
+    }
 
     // Shadows / Highlights adjustment in linear luminance domain
     if eff.shadows.abs() > 1e-4 || eff.highlights.abs() > 1e-4 {
@@ -391,9 +472,13 @@ fn eval_pixel_with_local(
         mapped = mapped.map(|v| (y + (v - y) * total_sat).clamp(0.0, 1.0));
     }
 
-    // Display-domain tone curve LUT
+    // Display-domain whites/blacks anchoring + tone curve LUT
     mapped.map(|v| {
-        let enc = linear_to_srgb(v.clamp(0.0, 1.0));
+        let enc = apply_whites_blacks(
+            linear_to_srgb(v.clamp(0.0, 1.0)),
+            params.whites,
+            params.blacks,
+        );
         let idx = (enc * 255.0).clamp(0.0, 255.0);
         let i0 = (idx.floor() as usize).min(255);
         let i1 = (i0 + 1).min(255);
@@ -413,6 +498,8 @@ pub fn eval_pixel(rgb: [f32; 3], params: &SdrParams, curve_lut: &[f32; 256]) -> 
         contrast: params.contrast,
         vibrance: params.vibrance,
         saturation: params.saturation,
+        temperature: params.temperature,
+        tint: params.tint,
     };
     eval_pixel_with_local(rgb, params, eff, curve_lut)
 }
@@ -434,10 +521,17 @@ pub fn eval_pixel_at(
         contrast: params.contrast,
         vibrance: params.vibrance,
         saturation: params.saturation,
+        temperature: params.temperature,
+        tint: params.tint,
     };
     if !params.masks.is_empty() {
+        let luma_w = params.sdr_primaries.luma_weights();
+        let hdr_luma = (luma_w[0] * rgb[0].max(0.0)
+            + luma_w[1] * rgb[1].max(0.0)
+            + luma_w[2] * rgb[2].max(0.0))
+        .max(1e-5);
         for m in &params.masks {
-            let w = m.sample_uv(u, v, aspect);
+            let w = m.sample_uv(u, v, aspect, hdr_luma);
             if w <= 1e-4 {
                 continue;
             }
@@ -447,6 +541,8 @@ pub fn eval_pixel_at(
             eff.contrast += w * m.adjustments.contrast;
             eff.vibrance += w * m.adjustments.vibrance;
             eff.saturation += w * m.adjustments.saturation;
+            eff.temperature += w * m.adjustments.temperature;
+            eff.tint += w * m.adjustments.tint;
         }
         eff.exposure_ev = eff.exposure_ev.clamp(-8.0, 8.0);
         eff.highlights = eff.highlights.clamp(-1.5, 1.5);
@@ -454,6 +550,8 @@ pub fn eval_pixel_at(
         eff.contrast = eff.contrast.clamp(0.25, 3.0);
         eff.vibrance = eff.vibrance.clamp(-1.5, 1.5);
         eff.saturation = eff.saturation.clamp(0.0, 3.0);
+        eff.temperature = eff.temperature.clamp(-1.5, 1.5);
+        eff.tint = eff.tint.clamp(-1.5, 1.5);
     }
     eval_pixel_with_local(rgb, params, eff, curve_lut)
 }
@@ -472,8 +570,8 @@ pub fn render_sdr(hdr: &HdrImage, params: &SdrParams) -> (RgbImage, Vec<[f32; 3]
         let y = (idx as u32) / hdr.width;
         let u = (x as f32 + 0.5) * inv_w;
         let v = (y as f32 + 0.5) * inv_h;
-        let in_target =
-            HdrImage::convert_rgb(src_rgb, hdr.primaries, params.sdr_primaries).map(|v| v.max(0.0));
+        // Keep unclipped wide-gamut components so `soft_gamut_compress` can roll them in smoothly.
+        let in_target = HdrImage::convert_rgb(src_rgb, hdr.primaries, params.sdr_primaries);
         let lin = eval_pixel_at(in_target, u, v, aspect, params, &curve_lut);
         let r8 = (linear_to_srgb(lin[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
         let g8 = (linear_to_srgb(lin[1].clamp(0.0, 1.0)) * 255.0).round() as u8;
@@ -579,6 +677,58 @@ mod tests {
         assert!(
             (bot_px[0] - unmasked_ref[0]).abs() < 1e-5,
             "unmasked bottom should be unchanged: bot={bot_px:?}, ref={unmasked_ref:?}"
+        );
+    }
+
+    #[test]
+    fn soft_gamut_compress_preserves_in_gamut_and_rolls_in_wide_gamut() {
+        // In-gamut skin/neutral color must be completely untouched
+        let in_gamut = [0.45, 0.32, 0.25];
+        let out = soft_gamut_compress(in_gamut, 1.0);
+        for c in 0..3 {
+            assert!((out[c] - in_gamut[c]).abs() < 1e-6);
+        }
+
+        // Two distinct out-of-gamut P3/BT.2020 reds (negative G/B in sRGB) must stay distinct
+        // instead of collapsing to the same hard-clipped [1.0, 0.0, 0.0]
+        let oog_a = [1.0, -0.05, -0.02];
+        let oog_b = [1.0, -0.35, -0.15];
+        let ca = soft_gamut_compress(oog_a, 1.0);
+        let cb = soft_gamut_compress(oog_b, 1.0);
+        assert!(ca[1] >= 0.0 && cb[1] >= 0.0);
+        assert!(
+            ca[1] > cb[1] + 0.01,
+            "gradations in out-of-gamut reds must stay distinct: a={ca:?}, b={cb:?}"
+        );
+    }
+
+    #[test]
+    fn whites_blacks_and_white_balance_behave_predictably() {
+        let base = SdrParams::default();
+        let lut = base.curve_lut();
+
+        // Whites/Blacks identity at 0
+        assert!((apply_whites_blacks(0.5, 0.0, 0.0) - 0.5).abs() < 1e-6);
+        assert!(apply_whites_blacks(0.85, 0.8, 0.0) > 0.95);
+        assert!(apply_whites_blacks(0.05, 0.0, -0.8) < 0.01);
+        assert!(apply_whites_blacks(0.0, 0.0, 0.5) > 0.05);
+
+        // Warm temperature shifts R > B while preserving neutral gray luminance
+        let mut warm = base.clone();
+        warm.temperature = 0.8;
+        let gray = [0.2, 0.2, 0.2];
+        let g0 = eval_pixel(gray, &base, &lut);
+        let gw = eval_pixel(gray, &warm, &lut);
+        let w = base.sdr_primaries.luma_weights();
+        let y0 = w[0] * g0[0] + w[1] * g0[1] + w[2] * g0[2];
+        let yw = w[0] * gw[0] + w[1] * gw[1] + w[2] * gw[2];
+        assert!(
+            gw[0] > gw[2] * 1.3,
+            "warm shift should increase R/B: {gw:?}"
+        );
+        assert!(
+            (yw - y0).abs() < 0.02,
+            "temperature should keep mid-gray luminance nearly constant: y0={y0}, yw={yw}"
         );
     }
 }

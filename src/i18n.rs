@@ -146,8 +146,18 @@ pub struct Strings {
     pub sl_highlights_tip: &'static str,
     pub sl_shadows: &'static str,
     pub sl_shadows_tip: &'static str,
+    pub sl_whites: &'static str,
+    pub sl_whites_tip: &'static str,
+    pub sl_blacks: &'static str,
+    pub sl_blacks_tip: &'static str,
     pub sl_contrast: &'static str,
     pub sl_contrast_tip: &'static str,
+    pub sl_temperature: &'static str,
+    pub sl_temperature_tip: &'static str,
+    pub sl_tint: &'static str,
+    pub sl_tint_tip: &'static str,
+    pub sl_gamut_compress: &'static str,
+    pub sl_gamut_compress_tip: &'static str,
     pub sl_white_point: &'static str,
     pub sl_white_point_tip: &'static str,
     pub sl_hue_preserve: &'static str,
@@ -167,8 +177,12 @@ pub struct Strings {
     pub sec_masks: &'static str,
     pub mask_add_brush: &'static str,
     pub mask_add_gradient: &'static str,
+    pub mask_add_radial: &'static str,
+    pub mask_add_luma: &'static str,
     pub mask_brush_name: &'static str,
     pub mask_gradient_name: &'static str,
+    pub mask_radial_name: &'static str,
+    pub mask_luma_name: &'static str,
     pub mask_overlay: &'static str,
     pub mask_overlay_tip: &'static str,
     pub mask_edit_toggle: &'static str,
@@ -185,6 +199,16 @@ pub struct Strings {
     pub mask_brush_hint: &'static str,
     pub mask_grad_reverse: &'static str,
     pub mask_grad_hint: &'static str,
+    pub mask_radial_hint: &'static str,
+    pub mask_luma_filter: &'static str,
+    pub mask_luma_filter_tip: &'static str,
+    pub mask_luma_min: &'static str,
+    pub mask_luma_max: &'static str,
+    pub mask_luma_feather: &'static str,
+    pub mask_luma_preset_hdr: &'static str,
+    pub mask_luma_preset_high: &'static str,
+    pub mask_luma_preset_mid: &'static str,
+    pub mask_luma_preset_shad: &'static str,
     pub mask_local_adj: &'static str,
     pub mask_reset_adj_tip: &'static str,
 
@@ -205,9 +229,12 @@ pub struct Strings {
     pub btn_check_size_tip: &'static str,
     pub btn_export: &'static str,
 
-    // Viewport badges
+    // Viewport badges & legends
     pub badge_sdr: &'static str,
     pub badge_compare: &'static str,
+    pub badge_masks_bypassed: &'static str,
+    pub legend_over_title: &'static str,
+    pub legend_over_sdr_note: &'static str,
 }
 
 static DE: Strings = Strings {
@@ -269,8 +296,19 @@ static DE: Strings = Strings {
     sl_highlights_tip: "Helle Bildbereiche abdunkeln oder anheben",
     sl_shadows: "Schatten",
     sl_shadows_tip: "Dunkle Bildbereiche aufhellen oder vertiefen",
+    sl_whites: "Weiss",
+    sl_whites_tip: "Verankert den Weisspunkt der SDR-Ausgabe (gut mit Clipping-Zebra [C])",
+    sl_blacks: "Schwarz",
+    sl_blacks_tip: "Vertieft sattes Schwarz (negativ) oder hebt tiefste Tiefen sanft an (positiv)",
     sl_contrast: "Kontrast",
     sl_contrast_tip: "Kontrast um 18 % lineares Mittelgrau",
+    sl_temperature: "Temperatur",
+    sl_temperature_tip: "Kühler (Blau) oder wärmer (Gelb), helligkeitsneutral",
+    sl_tint: "Tönung",
+    sl_tint_tip: "Grün (negativ) oder Magenta (positiv), helligkeitsneutral",
+    sl_gamut_compress: "Gamut-Kompr. (%)",
+    sl_gamut_compress_tip:
+        "Weiche Gamut-Kompression für Wide-Gamut-Farben (P3/BT.2020 → sRGB) gegen Farbton-Kippen",
     sl_white_point: "Roll-Off / Weiss",
     sl_white_point_tip: "HDR-Pegel, ab dem Spitzlichter sanft auf SDR-Weiss auslaufen",
     sl_hue_preserve: "Farb-Erhalt (%)",
@@ -290,10 +328,15 @@ static DE: Strings = Strings {
     sec_masks: "Masken (Experimentell)",
     mask_add_brush: "+ Pinsel",
     mask_add_gradient: "+ Verlauf",
+    mask_add_radial: "+ Radial",
+    mask_add_luma: "+ Luminanz",
     mask_brush_name: "Pinsel",
     mask_gradient_name: "Verlauf",
+    mask_radial_name: "Radial",
+    mask_luma_name: "Luminanz",
     mask_overlay: "Overlay (O)",
-    mask_overlay_tip: "Zeigt die ausgewählte Maske als rotes Overlay im Bild [Taste O]",
+    mask_overlay_tip:
+        "Zeigt die ausgewählte Maske als rotes Overlay im Bild [O] – wird beim Ziehen von Bildreglern automatisch ausgeblendet · [M] halten: Masken kurzzeitig aus",
     mask_edit_toggle: "Bearbeiten",
     mask_edit_toggle_tip:
         "Werkzeug im Bild aktivieren/pausieren [Esc] – Mittelklick verschiebt das Bild jederzeit",
@@ -310,6 +353,17 @@ static DE: Strings = Strings {
         "Linksklick: malen · Alt/Rechtsklick: radieren · [ / ] oder Shift+Rad: Grösse",
     mask_grad_reverse: "Richtung umkehren",
     mask_grad_hint: "Start-/Endpunkt im Bild ziehen · Mitte verschiebt den Verlauf",
+    mask_radial_hint: "Mitte verschiebt · Achsenpunkte skalieren (Shift = Kreis)",
+    mask_luma_filter: "Luminanz-Bereich",
+    mask_luma_filter_tip:
+        "Schränkt diese Maske auf einen HDR-Helligkeitsbereich ein (0 EV = SDR-Weiss)",
+    mask_luma_min: "Min (EV)",
+    mask_luma_max: "Max (EV)",
+    mask_luma_feather: "Übergang (EV)",
+    mask_luma_preset_hdr: "HDR >0",
+    mask_luma_preset_high: "Lichter",
+    mask_luma_preset_mid: "Mitten",
+    mask_luma_preset_shad: "Schatten",
     mask_local_adj: "Lokale Anpassungen",
     mask_reset_adj_tip: "Lokale Anpassungen dieser Maske zurücksetzen",
 
@@ -331,6 +385,9 @@ static DE: Strings = Strings {
 
     badge_sdr: "SDR (Tone-Mapped)",
     badge_compare: "Direktvergleich",
+    badge_masks_bypassed: "Ohne Masken [M]",
+    legend_over_title: "HDR-Helligkeit (> SDR-Weiss)",
+    legend_over_sdr_note: "≤ 0 EV: SDR-Bereich (abgedunkeltes Grau)",
 };
 
 static EN: Strings = Strings {
@@ -393,8 +450,19 @@ static EN: Strings = Strings {
     sl_highlights_tip: "Compress or lift bright areas",
     sl_shadows: "Shadows",
     sl_shadows_tip: "Lift or deepen dark areas",
+    sl_whites: "Whites",
+    sl_whites_tip: "Anchors the SDR white endpoint (pairs well with Clipping Zebra [C])",
+    sl_blacks: "Blacks",
+    sl_blacks_tip: "Deepens blacks (negative) or gently lifts deepest shadows (positive)",
     sl_contrast: "Contrast",
     sl_contrast_tip: "Contrast around 18 % linear mid-gray",
+    sl_temperature: "Temperature",
+    sl_temperature_tip: "Cooler (blue) or warmer (yellow), luminance-neutral",
+    sl_tint: "Tint",
+    sl_tint_tip: "Green (negative) or magenta (positive), luminance-neutral",
+    sl_gamut_compress: "Gamut Compr. (%)",
+    sl_gamut_compress_tip:
+        "Soft gamut compression for wide-gamut colors (P3/BT.2020 → sRGB) to prevent hue shifts",
     sl_white_point: "Roll-Off / White",
     sl_white_point_tip: "HDR level where specular highlights gently roll off to SDR white",
     sl_hue_preserve: "Hue Preserve (%)",
@@ -413,10 +481,15 @@ static EN: Strings = Strings {
     sec_masks: "Masks (Experimental)",
     mask_add_brush: "+ Brush",
     mask_add_gradient: "+ Gradient",
+    mask_add_radial: "+ Radial",
+    mask_add_luma: "+ Luminance",
     mask_brush_name: "Brush",
     mask_gradient_name: "Gradient",
+    mask_radial_name: "Radial",
+    mask_luma_name: "Luminance",
     mask_overlay: "Overlay (O)",
-    mask_overlay_tip: "Show the selected mask as a red rubylith overlay [Key O]",
+    mask_overlay_tip:
+        "Show the selected mask as a red rubylith overlay [O] – auto-hides while dragging adjustment sliders · hold [M] to bypass masks",
     mask_edit_toggle: "Edit tool",
     mask_edit_toggle_tip:
         "Enable/pause viewport mask tool [Esc] – middle-drag always pans the image",
@@ -432,6 +505,17 @@ static EN: Strings = Strings {
     mask_brush_hint: "Left-drag: paint · Alt/Right-drag: erase · [ / ] or Shift+Scroll: size",
     mask_grad_reverse: "Reverse direction",
     mask_grad_hint: "Drag Start/End handles on the image · Center moves the gradient",
+    mask_radial_hint: "Center moves · Axis handles resize (Shift = circle)",
+    mask_luma_filter: "Luminance range",
+    mask_luma_filter_tip:
+        "Restricts this mask to an HDR luminance range (0 EV = SDR white)",
+    mask_luma_min: "Min (EV)",
+    mask_luma_max: "Max (EV)",
+    mask_luma_feather: "Feather (EV)",
+    mask_luma_preset_hdr: "HDR >0",
+    mask_luma_preset_high: "Highlights",
+    mask_luma_preset_mid: "Midtones",
+    mask_luma_preset_shad: "Shadows",
     mask_local_adj: "Local adjustments",
     mask_reset_adj_tip: "Reset local adjustments for this mask",
 
@@ -454,6 +538,9 @@ static EN: Strings = Strings {
 
     badge_sdr: "SDR (Tone-Mapped)",
     badge_compare: "Compare",
+    badge_masks_bypassed: "Masks bypassed [M]",
+    legend_over_title: "HDR Brightness (> SDR white)",
+    legend_over_sdr_note: "≤ 0 EV: SDR range (dimmed grayscale)",
 };
 
 static FR: Strings = Strings {
@@ -517,8 +604,19 @@ static FR: Strings = Strings {
     sl_highlights_tip: "Compresser ou relever les zones claires",
     sl_shadows: "Ombres",
     sl_shadows_tip: "Éclaircir ou assombrir les zones sombres",
+    sl_whites: "Blancs",
+    sl_whites_tip: "Ancre le point blanc SDR (idéal avec l'écrêtage [C])",
+    sl_blacks: "Noirs",
+    sl_blacks_tip: "Approfondit les noirs (négatif) ou relève les ombres profondes (positif)",
     sl_contrast: "Contraste",
     sl_contrast_tip: "Contraste autour du gris moyen linéaire (18 %)",
+    sl_temperature: "Température",
+    sl_temperature_tip: "Plus froid (bleu) ou plus chaud (jaune), neutre en luminance",
+    sl_tint: "Teinte",
+    sl_tint_tip: "Vert (négatif) ou magenta (positif), neutre en luminance",
+    sl_gamut_compress: "Compr. gamut (%)",
+    sl_gamut_compress_tip:
+        "Compression douce du gamut (P3/BT.2020 → sRGB) pour éviter les dérives de teinte",
     sl_white_point: "Roll-Off / Blanc",
     sl_white_point_tip: "Niveau HDR où les hautes lumières rejoignent doucement le blanc SDR",
     sl_hue_preserve: "Teinte lumières (%)",
@@ -538,10 +636,15 @@ static FR: Strings = Strings {
     sec_masks: "Masques (Expérimental)",
     mask_add_brush: "+ Pinceau",
     mask_add_gradient: "+ Dégradé",
+    mask_add_radial: "+ Radial",
+    mask_add_luma: "+ Luminance",
     mask_brush_name: "Pinceau",
     mask_gradient_name: "Dégradé",
+    mask_radial_name: "Radial",
+    mask_luma_name: "Luminance",
     mask_overlay: "Masque (O)",
-    mask_overlay_tip: "Affiche le masque sélectionné en superposition rouge [Touche O]",
+    mask_overlay_tip:
+        "Affiche le masque sélectionné en superposition rouge [O] – masqué pendant le réglage des curseurs · maintenir [M] pour désactiver les masques",
     mask_edit_toggle: "Éditer",
     mask_edit_toggle_tip:
         "Activer/mettre en pause l'outil de masque [Échap] – clic milieu déplace toujours l'image",
@@ -558,6 +661,17 @@ static FR: Strings = Strings {
         "Clic gauche : peindre · Alt/Clic droit : effacer · [ / ] ou Maj+Molette : taille",
     mask_grad_reverse: "Inverser le sens",
     mask_grad_hint: "Glissez les points Début/Fin sur l'image · Le centre déplace le dégradé",
+    mask_radial_hint: "Centre déplace · Poignées d'axes redimensionnent (Maj = cercle)",
+    mask_luma_filter: "Plage de luminance",
+    mask_luma_filter_tip:
+        "Limite ce masque à une plage de luminance HDR (0 EV = blanc SDR)",
+    mask_luma_min: "Min (EV)",
+    mask_luma_max: "Max (EV)",
+    mask_luma_feather: "Transition (EV)",
+    mask_luma_preset_hdr: "HDR >0",
+    mask_luma_preset_high: "Lumières",
+    mask_luma_preset_mid: "Moyens",
+    mask_luma_preset_shad: "Ombres",
     mask_local_adj: "Réglages locaux",
     mask_reset_adj_tip: "Réinitialiser les réglages locaux de ce masque",
 
@@ -580,6 +694,9 @@ static FR: Strings = Strings {
 
     badge_sdr: "SDR (Tone-Mapped)",
     badge_compare: "Comparaison",
+    badge_masks_bypassed: "Masques désactivés [M]",
+    legend_over_title: "Luminance HDR (> blanc SDR)",
+    legend_over_sdr_note: "≤ 0 EV : plage SDR (gris assombri)",
 };
 
 static IT: Strings = Strings {
@@ -643,8 +760,19 @@ static IT: Strings = Strings {
     sl_highlights_tip: "Comprimi o solleva le zone luminose",
     sl_shadows: "Ombre",
     sl_shadows_tip: "Schiarisci o approfondisci le zone scure",
+    sl_whites: "Bianchi",
+    sl_whites_tip: "Ancora il punto bianco SDR (ottimo con il clipping [C])",
+    sl_blacks: "Neri",
+    sl_blacks_tip: "Approfondisce i neri (negativo) o solleva leggermente le ombre (positivo)",
     sl_contrast: "Contrasto",
     sl_contrast_tip: "Contrasto attorno al grigio medio lineare (18 %)",
+    sl_temperature: "Temperatura",
+    sl_temperature_tip: "Più freddo (blu) o più caldo (giallo), neutro in luminanza",
+    sl_tint: "Tinta",
+    sl_tint_tip: "Verde (negativo) o magenta (positivo), neutro in luminanza",
+    sl_gamut_compress: "Compr. gamut (%)",
+    sl_gamut_compress_tip:
+        "Compressione morbida del gamut (P3/BT.2020 → sRGB) per evitare slittamenti di tonalità",
     sl_white_point: "Roll-Off / Bianco",
     sl_white_point_tip: "Livello HDR oltre il quale le luci sfumano dolcemente verso il bianco SDR",
     sl_hue_preserve: "Tonalità luci (%)",
@@ -664,10 +792,15 @@ static IT: Strings = Strings {
     sec_masks: "Maschere (Sperimentale)",
     mask_add_brush: "+ Pennello",
     mask_add_gradient: "+ Gradiente",
+    mask_add_radial: "+ Radiale",
+    mask_add_luma: "+ Luminanza",
     mask_brush_name: "Pennello",
     mask_gradient_name: "Gradiente",
+    mask_radial_name: "Radiale",
+    mask_luma_name: "Luminanza",
     mask_overlay: "Overlay (O)",
-    mask_overlay_tip: "Mostra la maschera selezionata come overlay rosso [Tasto O]",
+    mask_overlay_tip:
+        "Mostra la maschera selezionata come overlay rosso [O] – nascosto mentre trascini i cursori · tieni [M] per disattivare temporaneamente le maschere",
     mask_edit_toggle: "Modifica",
     mask_edit_toggle_tip:
         "Attiva/pausa strumento maschera [Esc] – tasto centrale sposta sempre l'immagine",
@@ -684,6 +817,17 @@ static IT: Strings = Strings {
         "Tasto sinistro: dipingi · Alt/Destro: cancella · [ / ] o Shift+Rotella: dimensione",
     mask_grad_reverse: "Inverti direzione",
     mask_grad_hint: "Trascina i punti Inizio/Fine sull'immagine · Il centro sposta il gradiente",
+    mask_radial_hint: "Centro sposta · Maniglie assi ridimensionano (Shift = cerchio)",
+    mask_luma_filter: "Intervallo luminanza",
+    mask_luma_filter_tip:
+        "Limita questa maschera a un intervallo di luminanza HDR (0 EV = bianco SDR)",
+    mask_luma_min: "Min (EV)",
+    mask_luma_max: "Max (EV)",
+    mask_luma_feather: "Transizione (EV)",
+    mask_luma_preset_hdr: "HDR >0",
+    mask_luma_preset_high: "Alte luci",
+    mask_luma_preset_mid: "Mezzitoni",
+    mask_luma_preset_shad: "Ombre",
     mask_local_adj: "Regolazioni locali",
     mask_reset_adj_tip: "Ripristina le regolazioni locali di questa maschera",
 
@@ -706,6 +850,9 @@ static IT: Strings = Strings {
 
     badge_sdr: "SDR (Tone-Mapped)",
     badge_compare: "Confronto",
+    badge_masks_bypassed: "Maschere disattivate [M]",
+    legend_over_title: "Luminanza HDR (> bianco SDR)",
+    legend_over_sdr_note: "≤ 0 EV: intervallo SDR (grigio attenuato)",
 };
 
 #[cfg(test)]
@@ -742,6 +889,14 @@ mod tests {
             s.mask_brush_hint,
             s.mask_grad_hint,
             s.mask_edit_toggle_tip,
+            s.sl_whites,
+            s.sl_whites_tip,
+            s.sl_blacks_tip,
+            s.sl_gamut_compress_tip,
+            s.mask_luma_filter_tip,
+            s.mask_radial_hint,
+            s.legend_over_title,
+            s.legend_over_sdr_note,
         ] {
             assert!(!txt.contains('ß'), "Swiss German must not contain ß: {txt}");
         }

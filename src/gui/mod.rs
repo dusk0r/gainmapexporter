@@ -12,7 +12,7 @@ use crate::gainmap::{linear_to_srgb, SDR_WHITE_NITS};
 use crate::hdr_image::{HdrImage, HdrStats};
 use crate::i18n::{Lang, Strings};
 use crate::input;
-use crate::masks::{MaskKind, MaskLayer, MAX_MASKS};
+use crate::masks::{LumaPreset, MaskKind, MaskLayer, MAX_MASKS};
 use crate::tonemap::{self, CurvePreset, SdrParams, ToneMapper};
 use display_hdr::DisplayHdrStatus;
 use gpu_view::{
@@ -75,6 +75,14 @@ enum GradientHandle {
     Center,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RadialHandle {
+    Center,
+    RadiusX,
+    RadiusY,
+    Create,
+}
+
 enum BgResult {
     Loaded(PathBuf, Result<HdrImage, String>),
     Exported(PathBuf, Result<usize, String>),
@@ -121,6 +129,8 @@ struct ExporterState {
     last_brush_uv: Option<[f32; 2]>,
     dragging_gradient_handle: Option<GradientHandle>,
     gradient_drag_anchor: Option<([f32; 2], [f32; 2], [f32; 2])>,
+    dragging_radial_handle: Option<RadialHandle>,
+    radial_drag_anchor: Option<([f32; 2], [f32; 2])>,
 
     export_format: ExportFormat,
     max_edge: u32,
@@ -179,6 +189,8 @@ impl ExporterState {
             last_brush_uv: None,
             dragging_gradient_handle: None,
             gradient_drag_anchor: None,
+            dragging_radial_handle: None,
+            radial_drag_anchor: None,
             export_format: ExportFormat::Jpeg,
             max_edge: 0,
             gm_mode: GainMapMode::Mono,
@@ -397,7 +409,10 @@ impl ExporterState {
                     self.mask_edit_active = false;
                     self.last_brush_uv = None;
                     self.dragging_gradient_handle = None;
+                    self.dragging_radial_handle = None;
                     self.gradient_drag_anchor = None;
+                    self.dragging_radial_handle = None;
+                    self.radial_drag_anchor = None;
                     self.zoom_fit = true;
                     self.zoom_scale = 1.0;
                     self.pan = egui::Vec2::ZERO;
@@ -473,8 +488,7 @@ impl ExporterState {
             let y = (idx as u32) / w;
             let u = (x as f32 + 0.5) * inv_w;
             let v = (y as f32 + 0.5) * inv_h;
-            let in_cs = HdrImage::convert_rgb(px, hdr.primaries, self.sdr_params.sdr_primaries)
-                .map(|v| v.max(0.0));
+            let in_cs = HdrImage::convert_rgb(px, hdr.primaries, self.sdr_params.sdr_primaries);
             let sdr = tonemap::eval_pixel_at(in_cs, u, v, aspect, &self.sdr_params, &lut);
             let y = (luma_w[0] * sdr[0] + luma_w[1] * sdr[1] + luma_w[2] * sdr[2]).max(1e-4);
             let ev = y.log2();
@@ -484,8 +498,10 @@ impl ExporterState {
     }
 
     /// Helper for a compact slider row with label, slider, and single-value reset (`↺` + double-click).
+    /// When `active_drag` is `Some`, sets it to `true` while the user holds/drags this slider so
+    /// mask overlays auto-hide during tonal/color adjustments.
     #[allow(clippy::too_many_arguments)]
-    fn param_slider(
+    fn param_slider_ex(
         ui: &mut egui::Ui,
         s: &Strings,
         label: &str,
@@ -494,8 +510,10 @@ impl ExporterState {
         default_val: f32,
         log_scale: bool,
         tooltip: &str,
+        active_drag: Option<&mut bool>,
     ) -> bool {
         let mut changed = false;
+        let mut interacting = false;
         ui.horizontal(|ui| {
             let lbl = ui
                 .add_sized(
@@ -512,6 +530,9 @@ impl ExporterState {
                 slider = slider.logarithmic(true);
             }
             let sr = ui.add(slider);
+            if sr.dragged() || sr.is_pointer_button_down_on() {
+                interacting = true;
+            }
             if sr.changed() {
                 changed = true;
             }
@@ -529,7 +550,36 @@ impl ExporterState {
                 changed = true;
             }
         });
+        if interacting {
+            if let Some(flag) = active_drag {
+                *flag = true;
+            }
+        }
         changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn param_slider(
+        ui: &mut egui::Ui,
+        s: &Strings,
+        label: &str,
+        val: &mut f32,
+        range: std::ops::RangeInclusive<f32>,
+        default_val: f32,
+        log_scale: bool,
+        tooltip: &str,
+    ) -> bool {
+        Self::param_slider_ex(
+            ui,
+            s,
+            label,
+            val,
+            range,
+            default_val,
+            log_scale,
+            tooltip,
+            None,
+        )
     }
 
     fn build_ui(&mut self, ctx: &egui::Context, hdr_status: DisplayHdrStatus) {
@@ -537,11 +587,15 @@ impl ExporterState {
         self.poll_bg();
         let s = self.lang.strings();
 
-        // Global shortcuts (1..6 preview modes, C clipping, 0/F Fit, = 1:1) and hold-to-compare (Ctrl/Space)
+        // Global shortcuts (1..6 preview modes, C clipping, 0/F Fit, = 1:1),
+        // hold-to-compare (Ctrl/Space), and hold-to-bypass-masks (M).
         let mut hold_compare = false;
+        let mut hold_bypass_masks = false;
+        let mut hide_overlay_for_drag = self.dragging_curve_pt.is_some();
         if !ctx.wants_keyboard_input() {
             ctx.input(|i| {
                 hold_compare = i.modifiers.ctrl || i.key_down(egui::Key::Space);
+                hold_bypass_masks = i.key_down(egui::Key::M);
                 if i.key_pressed(egui::Key::Num1) {
                     self.preview_mode = PreviewMode::HdrOriginal;
                 } else if i.key_pressed(egui::Key::Num2) {
@@ -571,6 +625,8 @@ impl ExporterState {
                     self.last_brush_uv = None;
                     self.dragging_gradient_handle = None;
                     self.gradient_drag_anchor = None;
+                    self.dragging_radial_handle = None;
+                    self.radial_drag_anchor = None;
                 } else if i.key_pressed(egui::Key::OpenBracket) {
                     self.brush_radius = (self.brush_radius * 0.85).clamp(0.008, 0.45);
                 } else if i.key_pressed(egui::Key::CloseBracket) {
@@ -839,7 +895,7 @@ impl ExporterState {
 
                                 ui.add_space(4.0);
                                 let def = self.auto_defaults.clone();
-                                sdr_changed |= Self::param_slider(
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_exposure,
@@ -848,8 +904,9 @@ impl ExporterState {
                                     def.exposure_ev,
                                     false,
                                     s.sl_exposure_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
-                                sdr_changed |= Self::param_slider(
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_highlights,
@@ -858,8 +915,9 @@ impl ExporterState {
                                     0.0,
                                     false,
                                     s.sl_highlights_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
-                                sdr_changed |= Self::param_slider(
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_shadows,
@@ -868,8 +926,31 @@ impl ExporterState {
                                     0.0,
                                     false,
                                     s.sl_shadows_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
-                                sdr_changed |= Self::param_slider(
+                                sdr_changed |= Self::param_slider_ex(
+                                    ui,
+                                    s,
+                                    s.sl_whites,
+                                    &mut self.sdr_params.whites,
+                                    -1.0..=1.0,
+                                    0.0,
+                                    false,
+                                    s.sl_whites_tip,
+                                    Some(&mut hide_overlay_for_drag),
+                                );
+                                sdr_changed |= Self::param_slider_ex(
+                                    ui,
+                                    s,
+                                    s.sl_blacks,
+                                    &mut self.sdr_params.blacks,
+                                    -1.0..=1.0,
+                                    0.0,
+                                    false,
+                                    s.sl_blacks_tip,
+                                    Some(&mut hide_overlay_for_drag),
+                                );
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_contrast,
@@ -878,9 +959,32 @@ impl ExporterState {
                                     1.0,
                                     false,
                                     s.sl_contrast_tip,
+                                    Some(&mut hide_overlay_for_drag),
+                                );
+                                sdr_changed |= Self::param_slider_ex(
+                                    ui,
+                                    s,
+                                    s.sl_temperature,
+                                    &mut self.sdr_params.temperature,
+                                    -1.0..=1.0,
+                                    0.0,
+                                    false,
+                                    s.sl_temperature_tip,
+                                    Some(&mut hide_overlay_for_drag),
+                                );
+                                sdr_changed |= Self::param_slider_ex(
+                                    ui,
+                                    s,
+                                    s.sl_tint,
+                                    &mut self.sdr_params.tint,
+                                    -1.0..=1.0,
+                                    0.0,
+                                    false,
+                                    s.sl_tint_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
                                 if self.sdr_params.tone_mapper != ToneMapper::LinearClamp {
-                                    sdr_changed |= Self::param_slider(
+                                    sdr_changed |= Self::param_slider_ex(
                                         ui,
                                         s,
                                         s.sl_white_point,
@@ -889,10 +993,11 @@ impl ExporterState {
                                         def.white_point,
                                         true,
                                         s.sl_white_point_tip,
+                                        Some(&mut hide_overlay_for_drag),
                                     );
                                     let mut hue_pct =
                                         self.sdr_params.highlight_hue_preserve * 100.0;
-                                    if Self::param_slider(
+                                    if Self::param_slider_ex(
                                         ui,
                                         s,
                                         s.sl_hue_preserve,
@@ -901,12 +1006,29 @@ impl ExporterState {
                                         35.0,
                                         false,
                                         s.sl_hue_preserve_tip,
+                                        Some(&mut hide_overlay_for_drag),
                                     ) {
                                         self.sdr_params.highlight_hue_preserve = hue_pct / 100.0;
                                         sdr_changed = true;
                                     }
                                 }
-                                sdr_changed |= Self::param_slider(
+                                let mut gc_pct = self.sdr_params.gamut_compress * 100.0;
+                                if Self::param_slider_ex(
+                                    ui,
+                                    s,
+                                    s.sl_gamut_compress,
+                                    &mut gc_pct,
+                                    0.0..=100.0,
+                                    75.0,
+                                    false,
+                                    s.sl_gamut_compress_tip,
+                                    Some(&mut hide_overlay_for_drag),
+                                ) {
+                                    self.sdr_params.gamut_compress =
+                                        (gc_pct / 100.0).clamp(0.0, 1.0);
+                                    sdr_changed = true;
+                                }
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_vibrance,
@@ -915,8 +1037,9 @@ impl ExporterState {
                                     0.0,
                                     false,
                                     s.sl_vibrance_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
-                                sdr_changed |= Self::param_slider(
+                                sdr_changed |= Self::param_slider_ex(
                                     ui,
                                     s,
                                     s.sl_saturation,
@@ -925,6 +1048,7 @@ impl ExporterState {
                                     1.0,
                                     false,
                                     s.sl_saturation_tip,
+                                    Some(&mut hide_overlay_for_drag),
                                 );
 
                                 ui.horizontal(|ui| {
@@ -979,7 +1103,7 @@ impl ExporterState {
                         ui.separator();
 
                         // --- Section 3: Local Masks (Experimental) ---
-                        if self.draw_masks_section(ui, s) {
+                        if self.draw_masks_section(ui, s, &mut hide_overlay_for_drag) {
                             sdr_changed = true;
                         }
 
@@ -1223,7 +1347,10 @@ impl ExporterState {
                         }
                     };
 
-                    let active_mask_idx = if self.mask_edit_active && !hold_compare {
+                    let active_mask_idx = if self.mask_edit_active
+                        && !hold_compare
+                        && !hold_bypass_masks
+                    {
                         self.selected_mask
                             .filter(|&i| i < self.sdr_params.masks.len())
                     } else {
@@ -1233,9 +1360,13 @@ impl ExporterState {
                         .is_some_and(|i| self.sdr_params.masks[i].is_brush());
                     let active_is_gradient = active_mask_idx
                         .is_some_and(|i| self.sdr_params.masks[i].is_gradient());
+                    let active_is_radial = active_mask_idx
+                        .is_some_and(|i| self.sdr_params.masks[i].is_radial());
+                    let active_has_viewport_tool =
+                        active_is_brush || active_is_gradient || active_is_radial;
 
-                    // Double-click toggles Fit <-> 1:1 (only when not actively editing a mask)
-                    if resp.double_clicked() && active_mask_idx.is_none() {
+                    // Double-click toggles Fit <-> 1:1 (only when not actively editing a mask geometry)
+                    if resp.double_clicked() && !active_has_viewport_tool {
                         if self.zoom_fit {
                             self.zoom_fit = false;
                             self.zoom_scale = 1.0;
@@ -1320,8 +1451,10 @@ impl ExporterState {
 
                     let mut mask_modified = false;
                     let alt_down = ctx.input(|i| i.modifiers.alt);
+                    let shift_down = ctx.input(|i| i.modifiers.shift);
                     let primary_down = ctx.input(|i| i.pointer.primary_down());
                     let secondary_down = ctx.input(|i| i.pointer.secondary_down());
+                    let aspect = img.width.max(1) as f32 / img.height.max(1) as f32;
 
                     if resp.drag_started_by(egui::PointerButton::Primary) {
                         self.dragging_split = near_split;
@@ -1362,6 +1495,71 @@ impl ExporterState {
                                         }
                                         self.dragging_gradient_handle = Some(GradientHandle::End);
                                         self.gradient_drag_anchor = None;
+                                        mask_modified = true;
+                                    }
+                                }
+                            }
+                        } else if !near_split && active_is_radial {
+                            if let (Some(idx), Some(pos)) =
+                                (active_mask_idx, resp.interact_pointer_pos())
+                            {
+                                if let MaskKind::RadialGradient { center, radius, .. } =
+                                    self.sdr_params.masks[idx].kind
+                                {
+                                    let p_c =
+                                        uv_to_sdr_screen(center, self.pan, pre_img_w, pre_img_h);
+                                    let p_rx_pos = uv_to_sdr_screen(
+                                        [center[0] + radius[0], center[1]],
+                                        self.pan,
+                                        pre_img_w,
+                                        pre_img_h,
+                                    );
+                                    let p_rx_neg = uv_to_sdr_screen(
+                                        [center[0] - radius[0], center[1]],
+                                        self.pan,
+                                        pre_img_w,
+                                        pre_img_h,
+                                    );
+                                    let p_ry_pos = uv_to_sdr_screen(
+                                        [center[0], center[1] + radius[1]],
+                                        self.pan,
+                                        pre_img_w,
+                                        pre_img_h,
+                                    );
+                                    let p_ry_neg = uv_to_sdr_screen(
+                                        [center[0], center[1] - radius[1]],
+                                        self.pan,
+                                        pre_img_w,
+                                        pre_img_h,
+                                    );
+                                    const HIT_R: f32 = 13.0;
+                                    let uv = screen_to_uv(pos);
+                                    if pos.distance(p_c) <= HIT_R {
+                                        self.dragging_radial_handle = Some(RadialHandle::Center);
+                                        self.radial_drag_anchor = Some((center, uv));
+                                    } else if pos.distance(p_rx_pos) <= HIT_R
+                                        || pos.distance(p_rx_neg) <= HIT_R
+                                    {
+                                        self.dragging_radial_handle = Some(RadialHandle::RadiusX);
+                                        self.radial_drag_anchor = None;
+                                    } else if pos.distance(p_ry_pos) <= HIT_R
+                                        || pos.distance(p_ry_neg) <= HIT_R
+                                    {
+                                        self.dragging_radial_handle = Some(RadialHandle::RadiusY);
+                                        self.radial_drag_anchor = None;
+                                    } else {
+                                        // Dragging anywhere else draws a fresh radial mask from click point
+                                        if let MaskKind::RadialGradient {
+                                            center: c,
+                                            radius: r,
+                                            ..
+                                        } = &mut self.sdr_params.masks[idx].kind
+                                        {
+                                            *c = uv;
+                                            *r = [0.02, 0.02];
+                                        }
+                                        self.dragging_radial_handle = Some(RadialHandle::Create);
+                                        self.radial_drag_anchor = None;
                                         mask_modified = true;
                                     }
                                 }
@@ -1446,6 +1644,65 @@ impl ExporterState {
                             self.dragging_gradient_handle = None;
                             self.gradient_drag_anchor = None;
                         }
+                    } else if active_is_radial {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            if let (Some(idx), Some(handle), Some(pos)) = (
+                                active_mask_idx,
+                                self.dragging_radial_handle,
+                                resp.interact_pointer_pos(),
+                            ) {
+                                let uv = screen_to_uv(pos);
+                                if let MaskKind::RadialGradient { center, radius, .. } =
+                                    &mut self.sdr_params.masks[idx].kind
+                                {
+                                    match handle {
+                                        RadialHandle::Center => {
+                                            if let Some((orig_c, grab)) = self.radial_drag_anchor {
+                                                *center = [
+                                                    orig_c[0] + (uv[0] - grab[0]),
+                                                    orig_c[1] + (uv[1] - grab[1]),
+                                                ];
+                                                mask_modified = true;
+                                            }
+                                        }
+                                        RadialHandle::RadiusX => {
+                                            let rx = (uv[0] - center[0]).abs().clamp(0.015, 1.5);
+                                            radius[0] = rx;
+                                            if shift_down {
+                                                radius[1] = (rx * aspect).clamp(0.015, 1.5);
+                                            }
+                                            mask_modified = true;
+                                        }
+                                        RadialHandle::RadiusY => {
+                                            let ry = (uv[1] - center[1]).abs().clamp(0.015, 1.5);
+                                            radius[1] = ry;
+                                            if shift_down {
+                                                radius[0] =
+                                                    (ry / aspect.max(0.1)).clamp(0.015, 1.5);
+                                            }
+                                            mask_modified = true;
+                                        }
+                                        RadialHandle::Create => {
+                                            let dx = (uv[0] - center[0]).abs().clamp(0.015, 1.5);
+                                            let dy = (uv[1] - center[1]).abs().clamp(0.015, 1.5);
+                                            if shift_down {
+                                                let r_px = (dx * aspect).hypot(dy);
+                                                radius[0] =
+                                                    (r_px / aspect.max(0.1)).clamp(0.015, 1.5);
+                                                radius[1] = r_px.clamp(0.015, 1.5);
+                                            } else {
+                                                radius[0] = dx;
+                                                radius[1] = dy;
+                                            }
+                                            mask_modified = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !primary_down {
+                            self.dragging_radial_handle = None;
+                            self.radial_drag_anchor = None;
+                        }
                     } else if resp.dragged_by(egui::PointerButton::Primary) {
                         if self.zoom_fit {
                             self.zoom_scale = eff_scale;
@@ -1476,7 +1733,6 @@ impl ExporterState {
                     let v_max = ((half_h - self.pan.y) / img_h) + 0.5;
 
                     // Live pixel readout under mouse cursor
-                    let aspect = img.width.max(1) as f32 / img.height.max(1) as f32;
                     if let Some(pos) = resp.hover_pos() {
                         let c = pane_local_offset(pos);
                         let u = (c.x - self.pan.x) / img_w + 0.5;
@@ -1492,17 +1748,20 @@ impl ExporterState {
                                 hdr_rgb,
                                 img.primaries,
                                 self.sdr_params.sdr_primaries,
-                            )
-                            .map(|val| val.max(0.0));
-                            let lut = self.sdr_params.curve_lut();
-                            let sdr_lin = tonemap::eval_pixel_at(
-                                in_sdr_cs,
-                                u,
-                                v,
-                                aspect,
-                                &self.sdr_params,
-                                &lut,
                             );
+                            let lut = self.sdr_params.curve_lut();
+                            let sdr_lin = if hold_bypass_masks {
+                                tonemap::eval_pixel(in_sdr_cs, &self.sdr_params, &lut)
+                            } else {
+                                tonemap::eval_pixel_at(
+                                    in_sdr_cs,
+                                    u,
+                                    v,
+                                    aspect,
+                                    &self.sdr_params,
+                                    &lut,
+                                )
+                            };
                             let w_s = self.sdr_params.sdr_primaries.luma_weights();
                             let y_s = (w_s[0] * sdr_lin[0] + w_s[1] * sdr_lin[1] + w_s[2] * sdr_lin[2])
                                 .max(0.0);
@@ -1532,13 +1791,21 @@ impl ExporterState {
                         sbs_vertical: self.sbs_vertical,
                         uv_rect: [u_min, v_min, u_max, v_max],
                     });
-                    let overlay_idx = if self.show_mask_overlay && !hold_compare {
+                    let overlay_idx = if self.show_mask_overlay
+                        && !hold_compare
+                        && !hold_bypass_masks
+                        && !hide_overlay_for_drag
+                    {
                         self.selected_mask
                     } else {
                         None
                     };
-                    let mask_uniforms =
-                        MaskUniforms::build(&self.sdr_params.masks, overlay_idx, aspect);
+                    let active_masks: &[MaskLayer] = if hold_bypass_masks {
+                        &[]
+                    } else {
+                        &self.sdr_params.masks
+                    };
+                    let mask_uniforms = MaskUniforms::build(active_masks, overlay_idx, aspect);
                     let cb = egui_wgpu::Callback::new_paint_callback(
                         panel_rect,
                         HdrViewportCallback {
@@ -1552,8 +1819,8 @@ impl ExporterState {
                     );
                     ui.painter().add(cb);
 
-                    // Draw active mask tool overlays (brush cursor or gradient handles)
-                    if let Some(idx) = active_mask_idx {
+                    // Draw active mask tool overlays (brush cursor, gradient/radial handles)
+                    if let Some(idx) = active_mask_idx.filter(|_| !hide_overlay_for_drag) {
                         let painter = ui.painter().with_clip_rect(panel_rect);
                         match &self.sdr_params.masks[idx].kind {
                             MaskKind::Brush { .. } => {
@@ -1650,6 +1917,93 @@ impl ExporterState {
                                 draw_handle(p_mid, 5.0, egui::Color32::from_rgb(130, 195, 255));
                                 draw_handle(p_end, 6.5, egui::Color32::from_rgb(245, 245, 250));
                             }
+                            MaskKind::RadialGradient {
+                                center,
+                                radius,
+                                feather,
+                            } => {
+                                let p_c = uv_to_sdr_screen(*center, self.pan, img_w, img_h);
+                                let rx_px = radius[0] * img_w;
+                                let ry_px = radius[1] * img_h;
+                                let draw_ellipse =
+                                    |rx: f32, ry: f32, stroke: egui::Stroke| {
+                                        const SEGS: usize = 64;
+                                        let pts: Vec<egui::Pos2> = (0..SEGS)
+                                            .map(|k| {
+                                                let ang = (k as f32 / SEGS as f32)
+                                                    * std::f32::consts::TAU;
+                                                egui::Pos2::new(
+                                                    p_c.x + ang.cos() * rx,
+                                                    p_c.y + ang.sin() * ry,
+                                                )
+                                            })
+                                            .collect();
+                                        painter.add(egui::Shape::closed_line(pts, stroke));
+                                    };
+                                draw_ellipse(
+                                    rx_px,
+                                    ry_px,
+                                    egui::Stroke::new(
+                                        2.2_f32,
+                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                                    ),
+                                );
+                                draw_ellipse(
+                                    rx_px,
+                                    ry_px,
+                                    egui::Stroke::new(
+                                        1.2_f32,
+                                        egui::Color32::from_rgb(235, 242, 255),
+                                    ),
+                                );
+                                let inner_f = (1.0 - feather.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                if inner_f > 0.02 && inner_f < 0.98 {
+                                    draw_ellipse(
+                                        rx_px * inner_f,
+                                        ry_px * inner_f,
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                235, 242, 255, 130,
+                                            ),
+                                        ),
+                                    );
+                                }
+                                let draw_handle =
+                                    |p: egui::Pos2, r: f32, fill: egui::Color32| {
+                                        painter.circle_filled(p, r, fill);
+                                        painter.circle_stroke(
+                                            p,
+                                            r,
+                                            egui::Stroke::new(
+                                                1.4_f32,
+                                                egui::Color32::from_gray(20),
+                                            ),
+                                        );
+                                    };
+                                draw_handle(p_c, 5.5, egui::Color32::from_rgb(130, 195, 255));
+                                draw_handle(
+                                    egui::Pos2::new(p_c.x + rx_px, p_c.y),
+                                    5.5,
+                                    egui::Color32::from_rgb(245, 245, 250),
+                                );
+                                draw_handle(
+                                    egui::Pos2::new(p_c.x - rx_px, p_c.y),
+                                    4.5,
+                                    egui::Color32::from_rgb(220, 225, 235),
+                                );
+                                draw_handle(
+                                    egui::Pos2::new(p_c.x, p_c.y + ry_px),
+                                    5.5,
+                                    egui::Color32::from_rgb(245, 245, 250),
+                                );
+                                draw_handle(
+                                    egui::Pos2::new(p_c.x, p_c.y - ry_px),
+                                    4.5,
+                                    egui::Color32::from_rgb(220, 225, 235),
+                                );
+                            }
+                            MaskKind::Luminance => {}
                         }
                     }
 
@@ -1713,7 +2067,16 @@ impl ExporterState {
                                 &format!("{}: SDR", s.badge_compare),
                             );
                         }
+                        PreviewMode::HeadroomHighlight => {
+                            Self::draw_headroom_legend(ui.painter(), panel_rect, stats.headroom_ev, s);
+                        }
                         _ => {}
+                    }
+                    if hold_bypass_masks && !self.sdr_params.masks.is_empty() {
+                        draw_badge(
+                            egui::Pos2::new(panel_rect.left() + 10.0, panel_rect.bottom() - 32.0),
+                            s.badge_masks_bypassed,
+                        );
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
@@ -1745,9 +2108,138 @@ impl ExporterState {
         }
     }
 
+    /// Floating color-scale legend for view 6 (`PreviewMode::HeadroomHighlight`),
+    /// matching the style of `hdrmapviewer` in the bottom-right corner of the viewport.
+    fn draw_headroom_legend(
+        painter: &egui::Painter,
+        panel_rect: egui::Rect,
+        hdr_headroom_ev: f32,
+        s: &Strings,
+    ) {
+        let p = painter.with_clip_rect(panel_rect);
+        let compact = panel_rect.width() < 520.0;
+        let margin = if compact { 8.0 } else { 16.0 };
+        let pad = if compact { 6.0 } else { 8.0 };
+        let title_h = 14.0;
+        let bar_h = 10.0;
+        let label_h = 12.0;
+        let note_h = 13.0;
+        let card_w = if compact {
+            (panel_rect.width() - margin * 2.0).clamp(180.0, 240.0)
+        } else {
+            (panel_rect.width() - margin * 2.0).clamp(240.0, 340.0)
+        };
+        let card_h = pad + title_h + 4.0 + bar_h + 4.0 + label_h + 5.0 + note_h + pad;
+        let card = egui::Rect::from_min_size(
+            egui::Pos2::new(
+                (panel_rect.right() - margin - card_w).max(panel_rect.left() + 4.0),
+                (panel_rect.bottom() - margin - card_h).max(panel_rect.top() + 4.0),
+            ),
+            egui::Vec2::new(card_w, card_h),
+        );
+        p.rect(
+            card,
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgba_unmultiplied(20, 20, 24, 215),
+            egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_left = card.left() + pad;
+        let inner_right = card.right() - pad;
+        let title_y = card.top() + pad;
+        p.text(
+            egui::Pos2::new(inner_left, title_y),
+            egui::Align2::LEFT_TOP,
+            s.legend_over_title,
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_gray(230),
+        );
+
+        // Gradient bar matching `hdr_pass.wgsl`: linear mix(amber (1.0, 0.55, 0.05), magenta (1.0, 0.10, 0.55), t)
+        let bar_top = title_y + title_h + 4.0;
+        let bar = egui::Rect::from_min_max(
+            egui::Pos2::new(inner_left, bar_top),
+            egui::Pos2::new(inner_right, bar_top + bar_h),
+        );
+        const STEPS: usize = 64;
+        for i in 0..STEPS {
+            let t = i as f32 / (STEPS - 1) as f32;
+            let lr = 1.0_f32;
+            let lg = 0.55 * (1.0 - t) + 0.10 * t;
+            let lb = 0.05 * (1.0 - t) + 0.55 * t;
+            let col = egui::Color32::from_rgb(
+                (linear_to_srgb(lr) * 255.0).round() as u8,
+                (linear_to_srgb(lg) * 255.0).round() as u8,
+                (linear_to_srgb(lb) * 255.0).round() as u8,
+            );
+            let x0 = bar.left() + i as f32 * bar.width() / STEPS as f32;
+            let x1 = bar.left() + (i + 1) as f32 * bar.width() / STEPS as f32;
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::Pos2::new(x0, bar.top()),
+                    egui::Pos2::new(x1, bar.bottom()),
+                ),
+                egui::CornerRadius::ZERO,
+                col,
+            );
+        }
+
+        let span = hdr_headroom_ev.max(0.5);
+        let max_nits = 2f32.powf(span) * SDR_WHITE_NITS;
+        let label_y = bar.bottom() + 4.0;
+        p.text(
+            egui::Pos2::new(inner_left, label_y),
+            egui::Align2::LEFT_TOP,
+            format!("0.00 EV ({SDR_WHITE_NITS:.0} cd/m²)"),
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_gray(215),
+        );
+        p.text(
+            egui::Pos2::new(bar.center().x, label_y),
+            egui::Align2::CENTER_TOP,
+            format!("{:+.1} EV", span * 0.5),
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_gray(175),
+        );
+        p.text(
+            egui::Pos2::new(inner_right, label_y),
+            egui::Align2::RIGHT_TOP,
+            format!("{span:+.2} EV ({max_nits:.0} cd/m²)"),
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_gray(215),
+        );
+
+        let note_y = label_y + label_h + 5.0;
+        let swatch = egui::Rect::from_min_size(
+            egui::Pos2::new(inner_left, note_y + 1.5),
+            egui::Vec2::new(9.0, 9.0),
+        );
+        p.rect_filled(
+            swatch,
+            egui::CornerRadius::same(2),
+            egui::Color32::from_gray(95),
+        );
+        p.text(
+            egui::Pos2::new(inner_left + 14.0, note_y),
+            egui::Align2::LEFT_TOP,
+            s.legend_over_sdr_note,
+            egui::FontId::proportional(10.0),
+            egui::Color32::from_gray(175),
+        );
+    }
+
     /// Renders the experimental local masks section in the right control panel.
     /// Returns `true` if any mask parameter or geometry changed.
-    fn draw_masks_section(&mut self, ui: &mut egui::Ui, s: &Strings) -> bool {
+    fn draw_masks_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &Strings,
+        hide_overlay_for_drag: &mut bool,
+    ) -> bool {
         let mut changed = false;
         let can_add = self.image.is_some() && self.sdr_params.masks.len() < MAX_MASKS;
         let header_title = if self.sdr_params.masks.is_empty() {
@@ -1760,7 +2252,7 @@ impl ExporterState {
             .id_salt("sec_masks")
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(can_add, egui::Button::new(s.mask_add_brush))
                         .clicked()
@@ -1796,6 +2288,41 @@ impl ExporterState {
                         self.masks_gen = self.masks_gen.wrapping_add(1);
                         changed = true;
                     }
+                    if ui
+                        .add_enabled(can_add, egui::Button::new(s.mask_add_radial))
+                        .clicked()
+                    {
+                        if let Some(img) = &self.image {
+                            let id = self.next_mask_id;
+                            self.next_mask_id += 1;
+                            let name = format!("{} {id}", s.mask_radial_name);
+                            let aspect = img.width.max(1) as f32 / img.height.max(1) as f32;
+                            self.sdr_params
+                                .masks
+                                .push(MaskLayer::new_radial_gradient(id, name, aspect));
+                            self.selected_mask = Some(self.sdr_params.masks.len() - 1);
+                            self.mask_edit_active = true;
+                            self.show_mask_overlay = true;
+                            self.masks_gen = self.masks_gen.wrapping_add(1);
+                            changed = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(can_add, egui::Button::new(s.mask_add_luma))
+                        .clicked()
+                    {
+                        let id = self.next_mask_id;
+                        self.next_mask_id += 1;
+                        let name = format!("{} {id}", s.mask_luma_name);
+                        self.sdr_params
+                            .masks
+                            .push(MaskLayer::new_luminance(id, name));
+                        self.selected_mask = Some(self.sdr_params.masks.len() - 1);
+                        self.mask_edit_active = true;
+                        self.show_mask_overlay = true;
+                        self.masks_gen = self.masks_gen.wrapping_add(1);
+                        changed = true;
+                    }
                 });
 
                 if self.sdr_params.masks.is_empty() {
@@ -1813,10 +2340,11 @@ impl ExporterState {
                         {
                             changed = true;
                         }
-                        let prefix = if self.sdr_params.masks[i].is_brush() {
-                            "●"
-                        } else {
-                            "◧"
+                        let prefix = match self.sdr_params.masks[i].kind {
+                            MaskKind::Brush { .. } => "●",
+                            MaskKind::LinearGradient { .. } => "◧",
+                            MaskKind::RadialGradient { .. } => "◎",
+                            MaskKind::Luminance => "☀",
                         };
                         let lbl = format!("{prefix} {}", self.sdr_params.masks[i].name);
                         if ui.selectable_label(is_sel, lbl).clicked() {
@@ -1824,6 +2352,7 @@ impl ExporterState {
                             self.mask_edit_active = true;
                             self.last_brush_uv = None;
                             self.dragging_gradient_handle = None;
+                            self.dragging_radial_handle = None;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -1851,6 +2380,7 @@ impl ExporterState {
                     self.masks_gen = self.masks_gen.wrapping_add(1);
                     self.last_brush_uv = None;
                     self.dragging_gradient_handle = None;
+                    self.dragging_radial_handle = None;
                     if self.sdr_params.masks.is_empty() {
                         self.selected_mask = None;
                         self.mask_edit_active = false;
@@ -1883,7 +2413,7 @@ impl ExporterState {
                 });
 
                 let mut op_pct = self.sdr_params.masks[sel].opacity * 100.0;
-                if Self::param_slider(
+                if Self::param_slider_ex(
                     ui,
                     s,
                     s.mask_opacity,
@@ -1892,12 +2422,14 @@ impl ExporterState {
                     100.0,
                     false,
                     s.mask_opacity,
+                    Some(hide_overlay_for_drag),
                 ) {
                     self.sdr_params.masks[sel].opacity = (op_pct / 100.0).clamp(0.0, 1.0);
                     changed = true;
                 }
 
                 // Tool-specific controls
+                let is_luma_only = self.sdr_params.masks[sel].is_luminance();
                 if self.sdr_params.masks[sel].is_brush() {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.brush_erase, false, s.mask_brush_paint);
@@ -1955,7 +2487,7 @@ impl ExporterState {
                             .small()
                             .color(egui::Color32::from_gray(145)),
                     );
-                } else {
+                } else if self.sdr_params.masks[sel].is_gradient() {
                     ui.horizontal(|ui| {
                         if ui.small_button(s.mask_grad_reverse).clicked()
                             && self.sdr_params.masks[sel].reverse_gradient()
@@ -1967,6 +2499,98 @@ impl ExporterState {
                         egui::RichText::new(s.mask_grad_hint)
                             .small()
                             .color(egui::Color32::from_gray(145)),
+                    );
+                } else if let MaskKind::RadialGradient { feather, .. } =
+                    &mut self.sdr_params.masks[sel].kind
+                {
+                    let mut feather_pct = *feather * 100.0;
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_brush_feather,
+                        &mut feather_pct,
+                        0.0..=100.0,
+                        50.0,
+                        false,
+                        s.mask_brush_feather,
+                    ) {
+                        *feather = (feather_pct / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(s.mask_radial_hint)
+                            .small()
+                            .color(egui::Color32::from_gray(145)),
+                    );
+                }
+
+                // Luminance range selector (primary for Luminance mask, optional filter for all others)
+                ui.add_space(4.0);
+                if !is_luma_only
+                    && ui
+                        .checkbox(
+                            &mut self.sdr_params.masks[sel].luma_filter.enabled,
+                            s.mask_luma_filter,
+                        )
+                        .on_hover_text(s.mask_luma_filter_tip)
+                        .changed()
+                {
+                    changed = true;
+                }
+                if is_luma_only || self.sdr_params.masks[sel].luma_filter.enabled {
+                    let lf = &mut self.sdr_params.masks[sel].luma_filter;
+                    ui.horizontal_wrapped(|ui| {
+                        for (preset, lbl) in [
+                            (LumaPreset::HdrHighlights, s.mask_luma_preset_hdr),
+                            (LumaPreset::Highlights, s.mask_luma_preset_high),
+                            (LumaPreset::Midtones, s.mask_luma_preset_mid),
+                            (LumaPreset::Shadows, s.mask_luma_preset_shad),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                lf.apply_preset(preset);
+                                changed = true;
+                            }
+                        }
+                    });
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_luma_min,
+                        &mut lf.min_ev,
+                        -8.0..=6.0,
+                        0.0,
+                        false,
+                        s.mask_luma_filter_tip,
+                    ) {
+                        if lf.min_ev > lf.max_ev {
+                            lf.max_ev = lf.min_ev;
+                        }
+                        changed = true;
+                    }
+                    if Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_luma_max,
+                        &mut lf.max_ev,
+                        -8.0..=6.0,
+                        6.0,
+                        false,
+                        s.mask_luma_filter_tip,
+                    ) {
+                        if lf.max_ev < lf.min_ev {
+                            lf.min_ev = lf.max_ev;
+                        }
+                        changed = true;
+                    }
+                    changed |= Self::param_slider(
+                        ui,
+                        s,
+                        s.mask_luma_feather,
+                        &mut lf.feather_ev,
+                        0.05..=4.0,
+                        0.75,
+                        false,
+                        s.mask_luma_filter_tip,
                     );
                 }
 
@@ -1988,7 +2612,7 @@ impl ExporterState {
                 });
 
                 let adj = &mut self.sdr_params.masks[sel].adjustments;
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_exposure,
@@ -1997,8 +2621,9 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_exposure_tip,
+                    Some(hide_overlay_for_drag),
                 );
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_highlights,
@@ -2007,8 +2632,9 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_highlights_tip,
+                    Some(hide_overlay_for_drag),
                 );
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_shadows,
@@ -2017,8 +2643,9 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_shadows_tip,
+                    Some(hide_overlay_for_drag),
                 );
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_contrast,
@@ -2027,8 +2654,31 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_contrast_tip,
+                    Some(hide_overlay_for_drag),
                 );
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
+                    ui,
+                    s,
+                    s.sl_temperature,
+                    &mut adj.temperature,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_temperature_tip,
+                    Some(hide_overlay_for_drag),
+                );
+                changed |= Self::param_slider_ex(
+                    ui,
+                    s,
+                    s.sl_tint,
+                    &mut adj.tint,
+                    -1.0..=1.0,
+                    0.0,
+                    false,
+                    s.sl_tint_tip,
+                    Some(hide_overlay_for_drag),
+                );
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_vibrance,
@@ -2037,8 +2687,9 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_vibrance_tip,
+                    Some(hide_overlay_for_drag),
                 );
-                changed |= Self::param_slider(
+                changed |= Self::param_slider_ex(
                     ui,
                     s,
                     s.sl_saturation,
@@ -2047,6 +2698,7 @@ impl ExporterState {
                     0.0,
                     false,
                     s.sl_saturation_tip,
+                    Some(hide_overlay_for_drag),
                 );
             });
         changed

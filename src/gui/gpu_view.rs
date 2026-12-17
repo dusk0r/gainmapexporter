@@ -70,10 +70,20 @@ pub struct HdrUniforms {
     pub highlight_hue_preserve: f32,
     pub white_point: f32,
 
+    pub whites: f32,
+    pub blacks: f32,
+    pub temperature: f32,
+    pub tint: f32,
+
+    pub gamut_compress: f32,
     pub hdr_headroom: f32,
     pub sim_headroom_ev: f32,
     pub gm_offset: f32,
+
     pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 
     pub uv_rect: [f32; 4],
     pub curve_lut: [[f32; 4]; 64],
@@ -118,6 +128,9 @@ impl HdrUniforms {
         if cfg.sbs_vertical {
             flags |= 2;
         }
+        if cfg.params.sdr_primaries == ColorPrimaries::DisplayP3 {
+            flags |= 4;
+        }
         Self {
             view_mode: cfg.mode.as_u32(),
             tone_mapper: tm,
@@ -131,10 +144,18 @@ impl HdrUniforms {
             vibrance: cfg.params.vibrance,
             highlight_hue_preserve: cfg.params.highlight_hue_preserve,
             white_point: cfg.params.white_point,
+            whites: cfg.params.whites,
+            blacks: cfg.params.blacks,
+            temperature: cfg.params.temperature,
+            tint: cfg.params.tint,
+            gamut_compress: cfg.params.gamut_compress,
             hdr_headroom: cfg.hdr_headroom.max(0.5),
             sim_headroom_ev: cfg.sim_headroom_ev.unwrap_or(-1.0),
             gm_offset: cfg.gm_offset,
             flags,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
             uv_rect: cfg.uv_rect,
             curve_lut,
         }
@@ -144,16 +165,18 @@ impl HdrUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct GpuMaskEntry {
-    /// 0 = LinearGradient, 1 = Brush
+    /// 0 = LinearGradient, 1 = Brush, 2 = RadialGradient, 3 = Luminance
     pub kind: u32,
-    /// bit 0 = enabled, bit 1 = inverted
+    /// bit 0 = enabled, bit 1 = inverted, bit 2 = luma_filter_enabled
     pub flags: u32,
     /// Texture2DArray layer index for Brush masks (0..MAX_MASKS-1)
     pub layer_idx: u32,
     pub opacity: f32,
 
-    /// (start.x, start.y, end.x, end.y) in normalized image UV
-    pub start_end: [f32; 4],
+    /// Linear: `(start.x, start.y, end.x, end.y)`; Radial: `(center.x, center.y, rx, ry)`
+    pub geom: [f32; 4],
+    /// `(min_ev, max_ev, feather_ev, radial_feather)`
+    pub luma_params: [f32; 4],
 
     pub exposure_ev: f32,
     pub highlights: f32,
@@ -162,8 +185,8 @@ pub struct GpuMaskEntry {
 
     pub vibrance: f32,
     pub saturation: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
+    pub temperature: f32,
+    pub tint: f32,
 }
 
 #[repr(C)]
@@ -190,26 +213,41 @@ impl MaskUniforms {
             if m.inverted {
                 flags |= 2;
             }
-            let (kind, start_end) = match &m.kind {
+            if m.is_luminance() || m.luma_filter.enabled {
+                flags |= 4;
+            }
+            let (kind, geom, radial_feather) = match &m.kind {
                 MaskKind::LinearGradient { start, end } => {
-                    (0u32, [start[0], start[1], end[0], end[1]])
+                    (0u32, [start[0], start[1], end[0], end[1]], 0.0)
                 }
-                MaskKind::Brush { .. } => (1u32, [0.0; 4]),
+                MaskKind::Brush { .. } => (1u32, [0.0; 4], 0.0),
+                MaskKind::RadialGradient {
+                    center,
+                    radius,
+                    feather,
+                } => (2u32, [center[0], center[1], radius[0], radius[1]], *feather),
+                MaskKind::Luminance => (3u32, [0.0; 4], 0.0),
             };
             entries[i] = GpuMaskEntry {
                 kind,
                 flags,
                 layer_idx: i as u32,
                 opacity: m.opacity.clamp(0.0, 1.0),
-                start_end,
+                geom,
+                luma_params: [
+                    m.luma_filter.min_ev,
+                    m.luma_filter.max_ev,
+                    m.luma_filter.feather_ev,
+                    radial_feather,
+                ],
                 exposure_ev: m.adjustments.exposure_ev,
                 highlights: m.adjustments.highlights,
                 shadows: m.adjustments.shadows,
                 contrast: m.adjustments.contrast,
                 vibrance: m.adjustments.vibrance,
                 saturation: m.adjustments.saturation,
-                _pad0: 0.0,
-                _pad1: 0.0,
+                temperature: m.adjustments.temperature,
+                tint: m.adjustments.tint,
             };
         }
         let ov = match overlay_index {

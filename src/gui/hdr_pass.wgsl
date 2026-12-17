@@ -14,10 +14,20 @@ struct HdrUniforms {
     highlight_hue_preserve: f32,
     white_point: f32,
 
+    whites: f32,
+    blacks: f32,
+    temperature: f32,
+    tint: f32,
+
+    gamut_compress: f32,
     hdr_headroom: f32,
     sim_headroom_ev: f32,
     gm_offset: f32,
+
     flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 
     uv_rect: vec4<f32>, // (uv_min_x, uv_min_y, uv_max_x, uv_max_y)
     curve_lut: array<vec4<f32>, 64>,
@@ -29,7 +39,8 @@ struct GpuMaskEntry {
     layer_idx: u32,
     opacity: f32,
 
-    start_end: vec4<f32>,
+    geom: vec4<f32>,
+    luma_params: vec4<f32>,
 
     exposure_ev: f32,
     highlights: f32,
@@ -38,8 +49,8 @@ struct GpuMaskEntry {
 
     vibrance: f32,
     saturation: f32,
-    _pad0: f32,
-    _pad1: f32,
+    temperature: f32,
+    tint: f32,
 };
 
 struct MaskUniforms {
@@ -139,8 +150,8 @@ fn tonemap_reinhard_per_ch(rgb: vec3<f32>, wp: f32) -> vec3<f32> {
     return clamp(x * (vec3<f32>(1.0) + x / wp2) / (vec3<f32>(1.0) + x), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn tonemap_reinhard_lum(rgb: vec3<f32>, wp: f32) -> vec3<f32> {
-    let y = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+fn tonemap_reinhard_lum(rgb: vec3<f32>, luma_w: vec3<f32>, wp: f32) -> vec3<f32> {
+    let y = max(dot(rgb, luma_w), 0.0);
     if y <= 1e-6 {
         return vec3<f32>(0.0);
     }
@@ -180,11 +191,75 @@ fn eval_tm_raw(v: vec3<f32>, wp: f32) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.822462 * c.r + 0.177538 * c.g,
+        0.0331942 * c.r + 0.9668058 * c.g,
+        0.0170826 * c.r + 0.0723974 * c.g + 0.91052 * c.b,
+    );
+}
+
+fn p3_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249402 * c.r - 0.22494018 * c.g,
+        -0.04205695 * c.r + 1.0420569 * c.g,
+        -0.01963755 * c.r - 0.07863605 * c.g + 1.0982736 * c.b,
+    );
+}
+
+fn smoothstep_safe(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = max(edge1 - edge0, 1e-5);
+    let t = clamp((x - edge0) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn soft_gamut_compress(rgb: vec3<f32>, strength: f32) -> vec3<f32> {
+    let clipped = max(rgb, vec3<f32>(0.0));
+    let s = clamp(strength, 0.0, 1.0);
+    if s <= 1e-4 {
+        return clipped;
+    }
+    let ach = max(max(rgb.r, rgb.g), rgb.b);
+    if ach <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    let thr = 0.815;
+    let span = 1.0 - thr;
+    let d = (vec3<f32>(ach) - rgb) / ach;
+    let excess = max(d - vec3<f32>(thr), vec3<f32>(0.0));
+    let d_comp = vec3<f32>(thr) + vec3<f32>(span) * (excess / (vec3<f32>(span) + excess));
+    let d_out = select(d, d_comp, d > vec3<f32>(thr));
+    let compressed = max(vec3<f32>(ach) * (vec3<f32>(1.0) - d_out), vec3<f32>(0.0));
+    return mix(clipped, compressed, s);
+}
+
+fn apply_whites_blacks(e: f32, whites: f32, blacks: f32) -> f32 {
+    if abs(whites) <= 1e-4 && abs(blacks) <= 1e-4 {
+        return e;
+    }
+    let lo = max(-blacks, 0.0) * 0.14;
+    let lift = max(blacks, 0.0) * 0.12;
+    let hi = 1.0 - max(whites, 0.0) * 0.22;
+    let cap = 1.0 + min(whites, 0.0) * 0.18;
+    let stretched = clamp((e - lo) / max(hi - lo, 0.05), 0.0, 1.0);
+    return clamp(lift + stretched * (cap - lift), 0.0, 1.0);
+}
+
+fn sample_luma_filter(luma_params: vec4<f32>, hdr_luma: f32) -> f32 {
+    let ev = log2(max(hdr_luma, 1e-4));
+    let lo = min(luma_params.x, luma_params.y);
+    let hi = max(luma_params.x, luma_params.y);
+    let f = max(luma_params.z, 0.05);
+    let low_w = select(smoothstep_safe(lo - f, lo, ev), 1.0, lo <= -7.9);
+    let high_w = select(1.0 - smoothstep_safe(hi, hi + f, ev), 1.0, hi >= 5.9);
+    return clamp(low_w * high_w, 0.0, 1.0);
+}
+
 fn sample_mask_raw(m: GpuMaskEntry, uv: vec2<f32>) -> f32 {
     if m.kind == 0u {
         // Analytical linear gradient with aspect-correct perpendicular isolines
-        let a = vec2<f32>(m.start_end.x * masks_u.aspect, m.start_end.y);
-        let b = vec2<f32>(m.start_end.z * masks_u.aspect, m.start_end.w);
+        let a = vec2<f32>(m.geom.x * masks_u.aspect, m.geom.y);
+        let b = vec2<f32>(m.geom.z * masks_u.aspect, m.geom.w);
         let d = b - a;
         let len2 = dot(d, d);
         if len2 <= 1e-8 {
@@ -194,38 +269,52 @@ fn sample_mask_raw(m: GpuMaskEntry, uv: vec2<f32>) -> f32 {
         let t = clamp(dot(p, d) / len2, 0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t);
         return 1.0 - s;
-    } else {
+    } else if m.kind == 1u {
         return textureSampleLevel(mask_tex, hdr_sampler, uv, i32(m.layer_idx), 0.0).r;
+    } else if m.kind == 2u {
+        // Analytical elliptical radial gradient
+        let rx = max(m.geom.z, 1e-4);
+        let ry = max(m.geom.w, 1e-4);
+        let dv = (uv - m.geom.xy) / vec2<f32>(rx, ry);
+        let dist = length(dv);
+        let inner = clamp(1.0 - clamp(m.luma_params.w, 0.0, 1.0), 0.0, 0.999);
+        return 1.0 - smoothstep_safe(inner, 1.0, dist);
+    } else {
+        // Pure luminance mask
+        return 1.0;
     }
 }
 
-fn sample_mask_weight(m: GpuMaskEntry, uv: vec2<f32>, ignore_enabled: bool) -> f32 {
+fn sample_mask_weight(m: GpuMaskEntry, uv: vec2<f32>, hdr_luma: f32, ignore_enabled: bool) -> f32 {
     if !ignore_enabled && (m.flags & 1u) == 0u {
         return 0.0;
     }
     if m.opacity <= 1e-4 {
         return 0.0;
     }
-    let raw = sample_mask_raw(m, uv);
+    var raw = sample_mask_raw(m, uv);
+    if (m.flags & 4u) != 0u {
+        raw = raw * sample_luma_filter(m.luma_params, hdr_luma);
+    }
     let val = select(raw, 1.0 - raw, (m.flags & 2u) != 0u);
     return clamp(val * m.opacity, 0.0, 1.0);
 }
 
-fn eval_sdr_linear(hdr_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
-    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
-
+fn eval_sdr_linear(hdr_in: vec3<f32>, luma_w: vec3<f32>, hdr_luma: f32, uv: vec2<f32>) -> vec3<f32> {
     var eff_exposure = u.exposure_ev;
     var eff_highlights = u.highlights;
     var eff_shadows = u.shadows;
     var eff_contrast = u.contrast;
     var eff_vibrance = u.vibrance;
     var eff_saturation = u.saturation;
+    var eff_temp = u.temperature;
+    var eff_tint = u.tint;
 
     if masks_u.mask_count > 0u {
         let count = min(masks_u.mask_count, 8u);
         for (var i = 0u; i < count; i = i + 1u) {
             let m = masks_u.masks[i];
-            let w = sample_mask_weight(m, uv, false);
+            let w = sample_mask_weight(m, uv, hdr_luma, false);
             if w > 1e-4 {
                 eff_exposure = eff_exposure + w * m.exposure_ev;
                 eff_highlights = eff_highlights + w * m.highlights;
@@ -233,6 +322,8 @@ fn eval_sdr_linear(hdr_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
                 eff_contrast = eff_contrast + w * m.contrast;
                 eff_vibrance = eff_vibrance + w * m.vibrance;
                 eff_saturation = eff_saturation + w * m.saturation;
+                eff_temp = eff_temp + w * m.temperature;
+                eff_tint = eff_tint + w * m.tint;
             }
         }
         eff_exposure = clamp(eff_exposure, -8.0, 8.0);
@@ -241,9 +332,20 @@ fn eval_sdr_linear(hdr_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         eff_contrast = clamp(eff_contrast, 0.25, 3.0);
         eff_vibrance = clamp(eff_vibrance, -1.5, 1.5);
         eff_saturation = clamp(eff_saturation, 0.0, 3.0);
+        eff_temp = clamp(eff_temp, -1.5, 1.5);
+        eff_tint = clamp(eff_tint, -1.5, 1.5);
     }
 
-    var c = max(hdr_rgb * pow(2.0, eff_exposure), vec3<f32>(0.0));
+    let in_gamut = soft_gamut_compress(hdr_in, u.gamut_compress);
+    var c = max(in_gamut * pow(2.0, eff_exposure), vec3<f32>(0.0));
+
+    if abs(eff_temp) > 1e-4 || abs(eff_tint) > 1e-4 {
+        let r_g = pow(2.0, eff_temp * 0.35 + eff_tint * 0.15);
+        let g_g = pow(2.0, -eff_tint * 0.25);
+        let b_g = pow(2.0, -eff_temp * 0.35 + eff_tint * 0.15);
+        let norm = 1.0 / max(luma_w.r * r_g + luma_w.g * g_g + luma_w.b * b_g, 1e-4);
+        c = c * vec3<f32>(r_g, g_g, b_g) * norm;
+    }
 
     if abs(eff_shadows) > 1e-4 || abs(eff_highlights) > 1e-4 {
         let y = max(dot(c, luma_w), 1e-6);
@@ -277,7 +379,7 @@ fn eval_sdr_linear(hdr_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
             var lum_mapped = vec3<f32>(0.0);
             if y > 1e-6 {
                 if u.tone_mapper == 1u {
-                    lum_mapped = tonemap_reinhard_lum(c, wp);
+                    lum_mapped = tonemap_reinhard_lum(c, luma_w, wp);
                 } else {
                     let y_out = clamp(eval_tm_raw(vec3<f32>(y), wp).g / wp_norm, 0.0, 1.0);
                     lum_mapped = clamp(c * (y_out / y), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -297,9 +399,12 @@ fn eval_sdr_linear(hdr_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         mapped = clamp(vec3<f32>(y) + (mapped - vec3<f32>(y)) * tot_sat, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    let cr = srgb_to_linear_ch(sample_curve(linear_to_srgb_ch(mapped.r)));
-    let cg = srgb_to_linear_ch(sample_curve(linear_to_srgb_ch(mapped.g)));
-    let cb = srgb_to_linear_ch(sample_curve(linear_to_srgb_ch(mapped.b)));
+    let er = apply_whites_blacks(linear_to_srgb_ch(mapped.r), u.whites, u.blacks);
+    let eg = apply_whites_blacks(linear_to_srgb_ch(mapped.g), u.whites, u.blacks);
+    let eb = apply_whites_blacks(linear_to_srgb_ch(mapped.b), u.whites, u.blacks);
+    let cr = srgb_to_linear_ch(sample_curve(er));
+    let cg = srgb_to_linear_ch(sample_curve(eg));
+    let cb = srgb_to_linear_ch(sample_curve(eb));
     return vec3<f32>(cr, cg, cb);
 }
 
@@ -369,16 +474,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let hdr_raw = textureSample(hdr_tex, hdr_sampler, uv).rgb;
-    let sdr_rgb = eval_sdr_linear(max(hdr_raw, vec3<f32>(0.0)), uv);
+    let sdr_is_p3 = (u.flags & 4u) != 0u;
+    let srgb_luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let sdr_luma_w = select(srgb_luma_w, vec3<f32>(0.22897456, 0.6917385, 0.07928691), sdr_is_p3);
+    let hdr_in_sdr_cs = select(hdr_raw, srgb_to_p3(hdr_raw), sdr_is_p3);
+    let hdr_luma = max(dot(max(hdr_in_sdr_cs, vec3<f32>(0.0)), sdr_luma_w), 1e-5);
+
+    let sdr_target = eval_sdr_linear(hdr_in_sdr_cs, sdr_luma_w, hdr_luma, uv);
+    let sdr_rgb = select(sdr_target, p3_to_srgb(sdr_target), sdr_is_p3);
     let hdr_disp = apply_sim_headroom(hdr_raw, sdr_rgb);
-    var sdr_disp = apply_clipping_zebra(sdr_rgb);
-    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let sdr_checked = apply_clipping_zebra(sdr_target);
+    var sdr_disp = select(sdr_checked, p3_to_srgb(sdr_checked), sdr_is_p3);
+    let luma_w = srgb_luma_w;
 
     // Optional rubylith overlay for the currently selected mask
     var mask_ov = 0.0;
     if masks_u.overlay_index >= 0 && u32(masks_u.overlay_index) < min(masks_u.mask_count, 8u) {
         let ov_m = masks_u.masks[u32(masks_u.overlay_index)];
-        mask_ov = sample_mask_weight(ov_m, uv, true);
+        mask_ov = sample_mask_weight(ov_m, uv, hdr_luma, true);
     }
     if mask_ov > 1e-3 {
         sdr_disp = mix(sdr_disp, vec3<f32>(0.92, 0.08, 0.12), mask_ov * 0.45);
